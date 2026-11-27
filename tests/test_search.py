@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 
 import rag.search as search
-from rag.qdrant_store import build, connect, point_id
-from rag.search import Searcher, minmax, tokenize
+from rag.qdrant_store import build, point_id
+from rag.search import minmax, open_searcher, tokenize
 
 CHUNKS = [
     {"id": "pages/a.md#0", "url": "u1", "title": "Бюджет", "level": "бакалавриат", "text": "бюджетные места на программе анализ данных"},
@@ -30,35 +30,43 @@ def test_point_id_is_stable():
 
 
 @pytest.fixture
-def searcher(tmp_path, monkeypatch):
+async def searcher(tmp_path, monkeypatch):
     index = tmp_path / "index"
     index.mkdir()
     np.save(index / "vectors.npy", VECTORS)
     (index / "chunks.json").write_text(json.dumps(CHUNKS, ensure_ascii=False), encoding="utf-8")
     build(index_path=str(index), path=tmp_path / "qdrant")
-    monkeypatch.setattr(search, "embed", lambda texts: np.array([QUERY["vector"]], dtype=np.float32))
-    return Searcher(client=connect(tmp_path / "qdrant"))
+    async def embed(texts):
+        return np.array([QUERY["vector"]], dtype=np.float32)
+
+    monkeypatch.setattr(search, "embed", embed)
+    async with open_searcher(tmp_path / "qdrant") as searcher:
+        yield searcher
 
 
 QUERY = {"vector": [1, 0, 0]}
 
 
-def test_searcher_loads_all_chunks(searcher):
+@pytest.mark.anyio
+async def test_searcher_loads_all_chunks(searcher):
     assert sorted(c["id"] for c in searcher.chunks) == sorted(c["id"] for c in CHUNKS)
 
 
-def test_dense_part_decides(searcher):
+@pytest.mark.anyio
+async def test_dense_part_decides(searcher):
     QUERY["vector"] = [0, 1, 0]
-    assert searcher.search("что-то нейтральное", k=1)[0]["chunk"]["id"] == "pages/b.md#0"
+    assert (await searcher.search("что-то нейтральное", k=1))[0]["chunk"]["id"] == "pages/b.md#0"
 
 
-def test_bm25_part_finds_code(searcher):
+@pytest.mark.anyio
+async def test_bm25_part_finds_code(searcher):
     QUERY["vector"] = [0.1, 0.1, 0.1]
-    assert searcher.search("09.03.04", k=1)[0]["chunk"]["id"] == "pages/c.md#0"
+    assert (await searcher.search("09.03.04", k=1))[0]["chunk"]["id"] == "pages/c.md#0"
 
 
-def test_level_filter(searcher):
+@pytest.mark.anyio
+async def test_level_filter(searcher):
     QUERY["vector"] = [0, 1, 0]
-    found = searcher.search("обучение", k=5, level="бакалавриат")
+    found = await searcher.search("обучение", k=5, level="бакалавриат")
     assert found and {r["chunk"]["level"] for r in found} == {"бакалавриат"}
-    assert searcher.search("обучение", k=5, level="аспирантура") == []
+    assert await searcher.search("обучение", k=5, level="аспирантура") == []

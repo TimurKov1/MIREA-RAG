@@ -22,6 +22,11 @@ def make_program(**kw):
 
 
 @pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.fixture
 def programs():
     return [
         make_program(),
@@ -33,6 +38,26 @@ def programs():
 
 
 @pytest.fixture
-def tools(programs, monkeypatch):
+def program_data(programs, monkeypatch):
     monkeypatch.setattr(tools_module, "load_programs", lambda: programs)
-    return tools_module.Tools(search_docs=lambda q: [{"title": "Страница", "place": "https://x/doc", "text": f"текст про {q}", "chunk_ids": ["pages/x.md#0"]}])
+
+
+@pytest.fixture
+async def mcp_tools(anyio_backend):
+    import httpx
+    from langchain_mcp_adapters.client import MultiServerMCPClient
+
+    from rag.mcp_server import create_server
+
+    app = create_server(object()).streamable_http_app()
+
+    def http_client(**kwargs):
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), **kwargs)
+
+    client = MultiServerMCPClient({"admissions": {
+        "url": "http://127.0.0.1:8000/mcp",
+        "transport": "streamable_http",
+        "httpx_client_factory": http_client,
+    }})
+    async with app.router.lifespan_context(app):
+        yield await client.get_tools()

@@ -3,11 +3,8 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from pydantic import BaseModel, TypeAdapter
-
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SOURCE = ROOT_DIR / "data" / "institutes"
-INSTITUTES_JSON = ROOT_DIR / "index" / "institutes.json"
 ROOT = "https://mirea.ru/education/the-institutes-and-faculties/"
 LEVELS = {"bakalavriat": "Бакалавриат", "magistratura": "Магистратура", "spetsialitet": "Специалитет", "aspirantura": "Аспирантура"}
 LEVEL_ORDER = list(LEVELS.values())
@@ -18,54 +15,6 @@ SECTIONS = {
     "contacts": {"contacts", "kontakty", "uchebnyy-otdel"},
 }
 NAME = re.compile(r"^[А-ЯЁ][а-яё]+(?:-[А-ЯЁ][а-яё]+)? [А-ЯЁ][а-яё]+ [А-ЯЁ][а-яё]+$")
-ALIASES = {
-    "institut-informatsionnykh-tekhnologiy": ["ит", "иит"], "institut-iskusstvennogo-intellekta": ["иии", "ии"],
-    "institut-kiberbezopasnosti-i-tsifrovykh-tekhnologiy": ["икцт", "икб"], "institut-radioelektroniki-i-industrialnogo-programmirovaniya": ["ирип"],
-    "institute-of-fine-chemical-technology": ["итхт", "тонкой химии"], "institut-tekhnologii-upravleniya": ["иту"],
-    "institut-peredovykh-izhenernykh-tekhnologiy": ["ипит"],
-}
-
-
-class Person(BaseModel):
-    name: str
-    role: str = ""
-    address: str = ""
-    phone: str = ""
-    email: str = ""
-    hours: list[str] = []
-
-
-class Unit(BaseModel):
-    name: str
-    url: str
-    file: str = ""
-    head: Person | None = None
-
-
-class ProgramRef(BaseModel):
-    level: str
-    code: str
-    name: str
-    url: str
-
-
-class Institute(BaseModel):
-    slug: str
-    name: str
-    url: str
-    head: str = ""
-    leadership_url: str = ""
-    leadership: list[Person] = []
-    programs: list[ProgramRef] = []
-    units: list[Unit] = []
-    contacts_title: str = ""
-    contacts_url: str = ""
-    contacts: list[Person] = []
-    aliases: list[str] = []
-
-    @property
-    def summary_file(self):
-        return f"institutes/summary/институт__{self.slug}.md"
 
 
 def load_pages():
@@ -145,37 +94,3 @@ def by_level(programs):
     for p in sorted(programs, key=lambda p: (p["code"], p["name"])):
         out[p["level"]].append(p)
     return out
-
-
-def parse_institutes():
-    """Институты как модели pydantic (для инструментов агента)."""
-    result = []
-    for slug, d in sorted(collect(load_pages()).items(), key=lambda kv: kv[1]["name"]):
-        result.append(Institute(slug=slug, name=d["name"], url=d["url"], head=head_of(d["leadership"]), leadership_url=d.get("leadership_url", ""),
-                                leadership=d["leadership"], programs=d["programs"], units=d["units"], contacts_title=d.get("contacts_title", ""),
-                                contacts_url=d.get("contacts_url", ""), contacts=d["contacts"], aliases=ALIASES.get(slug, [])))
-    return result
-
-
-def save_institutes():
-    institutes = parse_institutes()
-    INSTITUTES_JSON.parent.mkdir(exist_ok=True)
-    INSTITUTES_JSON.write_bytes(TypeAdapter(list[Institute]).dump_json(institutes, indent=1))
-    return institutes
-
-
-_cache = None
-
-
-def load_institutes():
-    """Таблица институтов: из index/institutes.json, если он есть, иначе разбирается из страниц данных. Один раз за процесс."""
-    global _cache
-    if _cache is None:
-        _cache = TypeAdapter(list[Institute]).validate_json(INSTITUTES_JSON.read_bytes()) if INSTITUTES_JSON.exists() else parse_institutes()
-    return _cache
-
-
-if __name__ == "__main__":
-    institutes = save_institutes()
-    print(f"Сохранено в {INSTITUTES_JSON.relative_to(ROOT_DIR)}: институтов {len(institutes)}, кафедр и подразделений {sum(len(i.units) for i in institutes)}, "
-          f"направлений {sum(len(i.programs) for i in institutes)}")

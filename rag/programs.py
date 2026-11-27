@@ -177,10 +177,5 @@ def load_programs():
 
 
 if __name__ == "__main__":
-    from collections import Counter
-    ps = save_programs()
-    print(f"Сохранено в {PROGRAMS_JSON.relative_to(ROOT)}")
-    print(f"Программ: {len(ps)}; по уровням: {dict(Counter(p.level for p in ps))}")
-    print(f"С указанным институтом: {sum(1 for p in ps if p.institute)}; с ценой: {sum(1 for p in ps if p.price)}; с бюджетными местами: "
-          f"{sum(1 for p in ps if p.budget_places is not None)}; с проходным: {sum(1 for p in ps if p.pass_budget is not None)}")
-    print(ps[0].model_dump_json(indent=1, exclude={"pass_budget_by_year"})[:900])
+    programs = save_programs()
+    print(f"Сохранено программ: {len(programs)}. Файл {PROGRAMS_JSON.relative_to(ROOT)}")

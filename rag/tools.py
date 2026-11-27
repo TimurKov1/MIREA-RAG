@@ -1,11 +1,10 @@
-import json
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 
 from rag.programs import YEAR, Program, load_programs
 from rag.search import tokenize
-from rag.tracing import observe
+from rag.tool_results import Source, ToolResult
 
 LEVELS = Literal["бакалавриат", "специалитет", "магистратура", "аспирантура"]
 SORT = Literal["budget_places", "paid_places", "pass_budget", "price", "name"]
@@ -34,33 +33,6 @@ class Filters(BaseModel):
     max_price: int | None = Field(None, description="базовая стоимость обучения в год не выше, рублей", ge=0)
 
 
-class FindProgramsArgs(Filters):
-    sort_by: SORT = Field("name", description="по какому полю сортировать результат")
-    descending: bool = Field(False, description="сортировать по убыванию (например, самые дорогие или с наибольшим числом мест)")
-    limit: int = Field(10, description=f"сколько программ показать, не больше {LIMIT}", ge=1, le=LIMIT)
-
-
-class CountProgramsArgs(Filters):
-    group_by: Literal["level", "institute", "city", "form"] | None = Field(None, description="если задано, показать число по каждому значению поля")
-    count: Literal["programs", "directions"] = Field("programs", description="что считать: programs — программы (профили), directions — направления подготовки (уникальные коды, "
-                                                     "у направления может быть несколько программ)")
-
-
-class GetProgramArgs(BaseModel):
-    query: str = Field(description="название программы или направления, код, можно с уровнем: «анализ данных магистратура», «09.03.04»", min_length=2)
-    level: LEVELS | None = Field(None, description="уровень образования, если он известен: у программ с одинаковым названием бывают разные уровни")
-
-
-class CompareProgramsArgs(BaseModel):
-    names: list[str] = Field(description="названия или коды двух-пяти программ для сравнения, например [«технологии виртуальных пространств», «разработка и дизайн компьютерных игр»]",
-                             min_length=2, max_length=5)
-    level: LEVELS | None = Field(None, description="уровень образования, если он у всех программ один и известен")
-
-
-class SearchDocsArgs(BaseModel):
-    query: str = Field(description="вопрос или ключевые слова для поиска по текстам сайта: правила приёма, сроки, документы, льготы, контакты, институты", min_length=2)
-
-
 def matches(p: Program, f: Filters) -> bool:
     text = lambda *parts: " ".join(x for x in parts if x).lower()
     checks = [
@@ -82,8 +54,13 @@ def matches(p: Program, f: Filters) -> bool:
     return all(checks)
 
 
-def programs_text(rows, n_of):
-    return "\n".join(f"[{n_of(p)}] " + describe(p) for p in rows)
+def program_parts(items, separator="\n"):
+    parts = []
+    for program, text in items:
+        if parts:
+            parts.append(separator)
+        parts.extend([program_source(program), f" {text}"])
+    return parts
 
 
 def describe(p: Program, full=False):
@@ -122,139 +99,141 @@ def name_score(query_tokens, p: Program):
     return sum(1 for t in query_tokens if t in tokens) / len(query_tokens) if query_tokens else 0
 
 
-class Tools:
-    """Инструменты агента. Каждый возвращает текст для модели; источники регистрируются с номерами, на которые модель ссылается в ответе."""
-
-    def __init__(self, search_docs=None):
-        self.programs = load_programs()
-        self.search_docs_fn = search_docs
-        self.sources = []
-
-    def register(self, title, place, text="", chunk_ids=()):
-        for n, s in enumerate(self.sources, 1):
-            if s["place"] == place:
-                return n
-        self.sources.append({"title": title, "place": place, "text": text, "chunk_ids": list(chunk_ids)})
-        return len(self.sources)
-
-    def program_source(self, p):
-        return self.register(p.title, p.url, chunk_ids=[f"pages/priem.mirea.ru/{p.file}#0"] if p.file else [])
+def program_source(program):
+    return Source(
+        title=program.title,
+        place=program.url,
+        text="",
+        chunk_ids=[f"pages/priem.mirea.ru/{program.file}#0"] if program.file else [],
+    )
 
 
-    def find_programs(self, a: FindProgramsArgs) -> str:
-        rows = [p for p in self.programs if matches(p, a)]
-        key = {"name": lambda p: p.title, "budget_places": lambda p: p.budget_places, "paid_places": lambda p: p.paid_places,
-               "pass_budget": lambda p: p.pass_budget, "price": lambda p: p.price}[a.sort_by]
-        known = [p for p in rows if key(p) is not None]
-        rows = sorted(known, key=key, reverse=a.descending) + [p for p in rows if key(p) is None]
-        shown = rows[:a.limit]
-        if not rows:
-            return "Не найдено ни одной программы с такими условиями."
-        return (f"Найдено программ: {len(rows)}, показано {len(shown)} (данные на {YEAR} год).\n"
-                + programs_text(shown, lambda p: self.program_source(p)))
+def resolve(programs, query, level=None):
+    """Программа по названию или коду: ("one", программа, похожие), ("many", [(оценка, программа)], лучшая оценка) или ("none", None, None)."""
+    tokens = tokenize(query)
+    pool = [p for p in programs if level is None or p.level == level]
+    exact = [p for p in pool if set(tokenize(p.name)) == set(tokens) or set(tokenize(f"{p.direction} {p.name}")) == set(tokens) or p.code in query]
+    if len(exact) == 1:
+        p = exact[0]
+        similar = [q for s, q in sorted(((name_score(tokens, q), q) for q in pool if q is not p), key=lambda sp: -sp[0]) if s >= 0.99][:3]
+        return "one", p, similar
+    scored = sorted(((name_score(tokens, p), p) for p in (exact or pool)), key=lambda sp: -sp[0])
+    scored = [(s, p) for s, p in scored if s > 0][:5]
+    if not scored:
+        return "none", None, None
+    best = scored[0][0]
+    top = [p for s, p in scored if s == best]
+    if best >= 0.99 and len(top) == 1:
+        return "one", top[0], []
+    return "many", scored, best
 
-    def count_programs(self, a: CountProgramsArgs) -> str:
-        rows = [p for p in self.programs if matches(p, a)]
-        unit = lambda group: len({p.code for p in group}) if a.count == "directions" else len(group)
-        what = "Направлений подготовки" if a.count == "directions" else "Программ"
-        if a.group_by is None:
-            return f"{what} с такими условиями: {unit(rows)}."
-        groups = {}
-        for p in rows:
-            groups.setdefault(getattr(p, a.group_by) or "не указано", []).append(p)
-        return (f"{what} с такими условиями: {unit(rows)}. По полю «{a.group_by}»:\n"
-                + "\n".join(f"- {k}: {unit(g)}" for k, g in sorted(groups.items(), key=lambda kv: -unit(kv[1]))))
 
-    def resolve(self, query, level=None):
-        """Программа по названию или коду: ("one", программа, похожие), ("many", [(оценка, программа)], лучшая оценка) или ("none", None, None)."""
-        tokens = tokenize(query)
-        pool = [p for p in self.programs if level is None or p.level == level]
-        exact = [p for p in pool if set(tokenize(p.name)) == set(tokens) or set(tokenize(f"{p.direction} {p.name}")) == set(tokens) or p.code in query]
-        if len(exact) == 1:
-            p = exact[0]
-            similar = [q for s, q in sorted(((name_score(tokens, q), q) for q in pool if q is not p), key=lambda sp: -sp[0]) if s >= 0.99][:3]
-            return "one", p, similar
-        scored = sorted(((name_score(tokens, p), p) for p in (exact or pool)), key=lambda sp: -sp[0])
-        scored = [(s, p) for s, p in scored if s > 0][:5]
-        if not scored:
-            return "none", None, None
-        best = scored[0][0]
-        top = [p for s, p in scored if s == best]
-        if best >= 0.99 and len(top) == 1:
-            return "one", top[0], []
-        return "many", scored, best
+async def find_programs(
+    filters: Filters | None = None,
+    sort_by: Annotated[SORT, Field(description="Поле сортировки результата")] = "name",
+    descending: Annotated[bool, Field(description="Сортировка по убыванию")] = False,
+    limit: Annotated[int, Field(ge=1, le=LIMIT, description="Число программ в результате")] = 10,
+) -> ToolResult:
+    """Отбирает и сортирует программы по баллам, местам, цене, институту, уровню и предметам.
+    Подходит для вопросов о перечнях, самых дорогих программах и программах с наибольшим числом мест.
+    """
+    criteria = filters or Filters()
+    rows = [p for p in load_programs() if matches(p, criteria)]
+    if not rows:
+        return ToolResult(parts=["Не найдено ни одной программы с такими условиями."])
+    field = "title" if sort_by == "name" else sort_by
 
-    def get_program(self, a: GetProgramArgs) -> str:
-        kind, found, extra = self.resolve(a.query, a.level)
+    def sort_value(program):
+        return getattr(program, field)
+
+    known = [p for p in rows if sort_value(p) is not None]
+    unknown = [p for p in rows if sort_value(p) is None]
+    shown = (sorted(known, key=sort_value, reverse=descending) + unknown)[:limit]
+    return ToolResult(parts=[
+        f"Найдено программ: {len(rows)}, показано {len(shown)} (данные на {YEAR} год).\n",
+        *program_parts((p, describe(p)) for p in shown),
+    ])
+
+
+async def count_programs(
+    filters: Filters | None = None,
+    group_by: Literal["level", "institute", "city", "form"] | None = None,
+    count: Annotated[Literal["programs", "directions"], Field(description="Программы (профили) или направления по уникальному коду")] = "programs",
+) -> ToolResult:
+    """Считает программы или уникальные направления по условиям, с разбивкой по уровню, институту, городу или форме."""
+    criteria = filters or Filters()
+    rows = [p for p in load_programs() if matches(p, criteria)]
+    unit = lambda group: len({p.code for p in group}) if count == "directions" else len(group)
+    what = "Направлений подготовки" if count == "directions" else "Программ"
+    if group_by is None:
+        return ToolResult(parts=[f"{what} с такими условиями: {unit(rows)}."])
+    groups = {}
+    for p in rows:
+        groups.setdefault(getattr(p, group_by) or "не указано", []).append(p)
+    return ToolResult(parts=[
+        f"{what} с такими условиями: {unit(rows)}. По полю «{group_by}»:\n"
+        + "\n".join(f"- {k}: {unit(g)}" for k, g in sorted(groups.items(), key=lambda kv: -unit(kv[1]))),
+    ])
+
+
+async def get_program(
+    query: Annotated[str, Field(min_length=2, description="Название или код программы")],
+    level: LEVELS | None = None,
+) -> ToolResult:
+    """Показывает карточку программы по названию или коду с местами, баллами по годам и ценами.
+    В карточке также есть срок, предметы, содержание обучения, карьерные возможности, практики и партнёры.
+    При неоднозначном названии показывает варианты для уточнения.
+    """
+    kind, found, extra = resolve(load_programs(), query, level)
+    if kind == "none":
+        return ToolResult(parts=["Программа с таким названием не найдена."])
+    if kind == "one":
+        parts = program_parts([(found, describe(found, full=True))])
+        if extra:
+            parts.append("\nЕсть программы с похожим названием: ")
+            parts.extend(program_parts(((p, f"{p.title} ({p.level})") for p in extra), separator="; "))
+        return ToolResult(parts=parts)
+    head = ("Подходит несколько программ, нужно уточнить (уровень, институт или название):" if extra >= 0.99
+            else "Точного совпадения с названием нет. Ближайшие по названию (возможно, нужной программы в базе нет):")
+    return ToolResult(parts=[head + "\n", *program_parts((p, describe(p)) for _, p in found)])
+
+
+async def compare_programs(
+    names: Annotated[list[str], Field(min_length=2, max_length=5, description="Названия или коды программ")],
+    level: LEVELS | None = None,
+) -> ToolResult:
+    """Сравнивает от двух до пяти программ по местам, проходным баллам, цене, сроку и вступительным испытаниям."""
+    catalog = load_programs()
+    programs = []
+    for name in names:
+        kind, found, extra = resolve(catalog, name, level)
         if kind == "none":
-            return "Программа с таким названием не найдена."
-        if kind == "one":
-            text = f"[{self.program_source(found)}] " + describe(found, full=True)
-            if extra:
-                text += "\nЕсть программы с похожим названием: " + "; ".join(f"[{self.program_source(q)}] {q.title} ({q.level})" for q in extra)
-            return text
-        head = ("Подходит несколько программ, нужно уточнить (уровень, институт или название):" if extra >= 0.99
-                else "Точного совпадения с названием нет. Ближайшие по названию (возможно, нужной программы в базе нет):")
-        return head + "\n" + programs_text([p for _, p in found], lambda p: self.program_source(p))
-
-    def compare_programs(self, a: CompareProgramsArgs) -> str:
-        programs = []
-        for name in a.names:
-            kind, found, extra = self.resolve(name, a.level)
-            if kind == "none":
-                return f"Программа «{name}» не найдена. Уточните название."
-            if kind == "many":
-                return (f"Название «{name}» подходит к нескольким программам, сравнить нельзя, пока не уточнено (уровень, институт или полное название):\n"
-                        + programs_text([p for _, p in found], lambda p: self.program_source(p)))
-            programs.append(found)
-        lines = [f"[{self.program_source(p)}] " + describe(p) + f"; срок обучения: {duration_text(p.duration_months)}" +
-                 (("; вступительные испытания: " + "; ".join(f"{e.subject} (мин. {e.min_score})" for e in p.exams)) if p.exams else "") for p in programs]
-        metrics = [("проходной балл на бюджет в прошлом году", "pass_budget", "выше"), ("проходной балл на платное в прошлом году", "pass_paid", "выше"),
-                   ("бюджетных мест", "budget_places", "больше"), ("платных мест", "paid_places", "больше"), ("базовая цена в год, руб.", "price", "выше")]
-        compare = []
-        for label, field, word in metrics:
-            values = [(p, getattr(p, field)) for p in programs if getattr(p, field) is not None]
-            if len(values) < 2:
-                continue
-            top = max(v for _, v in values)
-            winners = [p.name for p, v in values if v == top]
-            result = "одинаково у всех" if len(winners) == len(values) else f"{word} у: {', '.join(winners)}"
-            compare.append(f"- {label}: " + "; ".join(f"{p.name} {v}" for p, v in values) + f" ({result})")
-        return "Сравнение программ (данные на %d год):\n%s\n\nИтог по показателям:\n%s" % (YEAR, "\n".join(lines), "\n".join(compare))
-
-    def search_docs(self, a: SearchDocsArgs) -> str:
-        if self.search_docs_fn is None:
-            return "Поиск по текстам недоступен."
-        found = self.search_docs_fn(a.query)
-        return "\n\n".join(f"[{self.register(s['title'], s['place'], s['text'], s.get('chunk_ids', ()))}] {s['text']}" for s in found) or "Ничего не найдено."
-
-
-    SPECS = {
-        "search_docs": (SearchDocsArgs, "Поиск по текстам сайта приёмной комиссии и институтов: правила и сроки приёма, документы, льготы, стипендии, "
-                        "общежития, контакты, руководство и кафедры институтов. Подходит для вопросов, ответ на которые написан в тексте."),
-        "find_programs": (FindProgramsArgs, "Отбор и сортировка программ по таблице данных: проходной балл, бюджетные и платные места, цена, институт, уровень, "
-                          "предметы. Подходит для вопросов «какие программы…», «самая дорогая», «где больше всего мест», «с проходным ниже…»."),
-        "count_programs": (CountProgramsArgs, "Подсчёт программ по условиям (и по группам: по уровню, институту, городу, форме обучения). "
-                           "Подходит для вопросов «сколько программ…»."),
-        "get_program": (GetProgramArgs, "Карточка одной программы по названию или коду: места, цены, проходные баллы по годам, предметы, срок, институт, а также описание: чему учат, "
-                        "карьера и профессии выпускников, места практики, партнёры. Для просьбы «расскажи про программу» вызывай её. "
-                        "Если названию соответствует несколько программ, вернёт список для уточнения."),
-        "compare_programs": (CompareProgramsArgs, "Сравнение двух-пяти программ: места, цены, проходные баллы, предметы, срок и итог, у какой программы показатель выше. "
-                             "Для вопросов «что проходнее», «что дороже», «чем отличаются программы», «сравни…»."),
-    }
-
-    def schemas(self):
-        return [{"type": "function", "function": {"name": name, "description": description, "parameters": model.model_json_schema()}}
-                for name, (model, description) in self.SPECS.items()]
-
-    @observe(name="tool")
-    def call(self, name, arguments):
-        """Выполняет вызов, который вернула модель: проверяет аргументы по схеме, ошибки возвращает текстом, чтобы модель могла исправиться."""
-        if name not in self.SPECS:
-            return f"Неизвестный инструмент {name}. Доступны: {', '.join(self.SPECS)}."
-        model = self.SPECS[name][0]
-        try:
-            args = model.model_validate(json.loads(arguments) if isinstance(arguments, str) else arguments)
-        except (ValueError, ValidationError) as e:
-            return f"Ошибка в аргументах инструмента {name}: {str(e)[:400]}. Исправьте вызов."
-        return getattr(self, name)(args)
+            return ToolResult(parts=[f"Программа «{name}» не найдена. Уточните название."])
+        if kind == "many":
+            return ToolResult(parts=[
+                f"Название «{name}» подходит к нескольким программам, сравнить нельзя, пока не уточнено (уровень, институт или полное название):\n",
+                *program_parts((p, describe(p)) for _, p in found),
+            ])
+        programs.append(found)
+    items = []
+    for program in programs:
+        text = f"{describe(program)}; срок обучения: {duration_text(program.duration_months)}"
+        if program.exams:
+            text += "; вступительные испытания: " + "; ".join(f"{e.subject} (мин. {e.min_score})" for e in program.exams)
+        items.append((program, text))
+    metrics = [("проходной балл на бюджет в прошлом году", "pass_budget", "выше"), ("проходной балл на платное в прошлом году", "pass_paid", "выше"),
+               ("бюджетных мест", "budget_places", "больше"), ("платных мест", "paid_places", "больше"), ("базовая цена в год, руб.", "price", "выше")]
+    compare = []
+    for label, field, word in metrics:
+        values = [(p, getattr(p, field)) for p in programs if getattr(p, field) is not None]
+        if len(values) < 2:
+            continue
+        top = max(v for _, v in values)
+        winners = [p.name for p, v in values if v == top]
+        result = "одинаково у всех" if len(winners) == len(values) else f"{word} у: {', '.join(winners)}"
+        compare.append(f"- {label}: " + "; ".join(f"{p.name} {v}" for p, v in values) + f" ({result})")
+    return ToolResult(parts=[
+        f"Сравнение программ (данные на {YEAR} год):\n",
+        *program_parts(items),
+        "\n\nИтог по показателям:\n" + "\n".join(compare),
+    ])

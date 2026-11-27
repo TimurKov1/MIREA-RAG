@@ -7,8 +7,9 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import Message
 
+from rag.agent import load_assistant
 from rag.ask import HISTORY_TURNS, plain, respond
-from rag.search import Searcher
+from rag.search import Searcher, open_searcher
 from rag.telegram_format import format_reply
 
 GREETING = ("Здравствуйте! Я помощник приёмной комиссии РТУ МИРЭА. Задайте вопрос о поступлении: программы, баллы, "
@@ -16,7 +17,6 @@ GREETING = ("Здравствуйте! Я помощник приёмной ко
             "/new — начать новый разговор.")
 
 dp = Dispatcher()
-searcher = Searcher()
 histories = {}
 locks = {}
 
@@ -42,7 +42,7 @@ async def send(message: Message, html_text, plain_text):
 
 
 @dp.message()
-async def handle(message: Message):
+async def handle(message: Message, searcher: Searcher, graph):
     if not message.text:
         await message.answer("Я понимаю только текстовые вопросы.")
         return
@@ -50,7 +50,7 @@ async def handle(message: Message):
     async with locks.setdefault(chat_id, asyncio.Lock()):
         await message.bot.send_chat_action(chat_id, "typing")
         history = histories.get(chat_id, [])
-        text, found, query = await asyncio.to_thread(respond, searcher, chat_id, message.text, history)
+        text, found, _ = await respond(graph, searcher, chat_id, message.text, history)
         for html_text, plain_text in format_reply(text.strip() or "Не удалось сформулировать ответ.", found):
             await send(message, html_text, plain_text)
         histories[chat_id] = (history + [{"role": "user", "content": message.text}, {"role": "assistant", "content": plain(text)}])[-2 * HISTORY_TURNS:]
@@ -58,8 +58,10 @@ async def handle(message: Message):
 
 async def main():
     logging.basicConfig(level=logging.INFO)
+    graph = await load_assistant()
     bot = Bot(os.environ["TELEGRAM_TOKEN"])
-    await dp.start_polling(bot)
+    async with open_searcher() as searcher:
+        await dp.start_polling(bot, searcher=searcher, graph=graph)
 
 
 if __name__ == "__main__":

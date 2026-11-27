@@ -56,11 +56,3 @@ def load_chunks(folder=DATA):
         for i, part in enumerate(chunk_body(body)):
             chunks.append(Chunk(f"{prefix}{path.relative_to(folder)}#{i}", url, title, level, f"[{level}] {title}\n\n{part}"))
     return chunks
-
-
-if __name__ == "__main__":
-    chunks = load_chunks()
-    lengths = sorted(len(c.text) for c in chunks)
-    print(f"Фрагментов: {len(chunks)}; длина: мин {lengths[0]}, медиана {lengths[len(lengths) // 2]}, макс {lengths[-1]}")
-    for c in chunks[1000:1002]:
-        print("\n" + "=" * 80 + f"\n{c.id}\n" + "-" * 80 + f"\n{c.text}")

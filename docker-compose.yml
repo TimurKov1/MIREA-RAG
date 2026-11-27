@@ -12,9 +12,27 @@ services:
     env_file: .env
     environment:
       QDRANT_URL: http://qdrant:6333
-    depends_on: [qdrant]
+      MCP_URL: http://mcp:8000/mcp
+    depends_on:
+      mcp:
+        condition: service_healthy
     volumes:
       - ./logs:/app/logs
+
+  mcp:
+    image: mirea-rag
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      MCP_HOST: 0.0.0.0
+    command: ["python", "-m", "rag.mcp_server"]
+    depends_on: [qdrant]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
 
 volumes:
   qdrant_data:

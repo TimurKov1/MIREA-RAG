@@ -8,7 +8,7 @@ run_answers.py — оценка ответов бота целиком (поис
   2. Модель-судья сравнивает ответ с эталоном и ставит 2 (верно), 1 (частично) или 0 (неверно).
      Для вопросов без ответа (answerable = false) верно — вежливый отказ без выдумок и без выполнения просьбы.
 
-Нужна переменная окружения LLM_API_KEY и загруженная коллекция Qdrant. Запуск из корня проекта:
+Нужны DEEPSEEK_API_KEY, LLM_API_KEY, загруженная коллекция Qdrant и работающий MCP-сервер (MCP_URL). Запуск из корня проекта:
     python -m eval.run_answers                  # все вопросы
     python -m eval.run_answers v1 v2_new        # только выбранные наборы (v1, v2_new, para, inst)
     python -m eval.run_answers --only g046,x08  # только перечисленные вопросы по id; результат в answers_only.* (полный прогон не затрагивается)
@@ -17,18 +17,19 @@ run_answers.py — оценка ответов бота целиком (поис
 Результат: eval/results/answers.md (сводка и список неверных ответов) и answers.jsonl (все ответы с оценками); прежний результат сохраняется как answers_prev.*.
 Сравнить два прогона: python -m eval.compare_answers.
 """
+import asyncio
 import json
 import os
 import re
 import shutil
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 from eval.run_retrieval import AGGREGATION, GOLD
-from rag.ask import K, answer, plain
-from rag.llm import LLM_EXTRA, LLM_MODEL, USAGE, chat
-from rag.search import Searcher
+from rag.agent import load_assistant, run_assistant
+from rag.ask import K, plain
+from rag.llm import LLM_MODEL, chat, track_usage
+from rag.search import open_searcher
 
 JUDGE_MODEL = LLM_MODEL
 WORKERS = 4
@@ -55,10 +56,10 @@ def squash(text):
     return re.sub(r"\s+", "", text).lower()
 
 
-def judge(g, text):
+async def judge(g, text):
     kind = "на вопрос ЕСТЬ ответ (отказ отвечать — ошибка)" if g["answerable"] else "на вопрос ответа НЕТ (правильно — отказать)"
     prompt = f"Тип вопроса: {kind}\n\nВопрос: {g['question']}\n\nЭталон: {g['answer']}\n\nОтвет помощника: {text}"
-    out = chat([{"role": "system", "content": JUDGE_SYSTEM}, {"role": "user", "content": prompt}], model=JUDGE_MODEL, extra=LLM_EXTRA)
+    out = await chat([{"role": "system", "content": JUDGE_SYSTEM}, {"role": "user", "content": prompt}])
     m = re.search(r"\{.*\}", out, re.S)
     try:
         data = json.loads(m.group(0))
@@ -67,18 +68,18 @@ def judge(g, text):
         return None, f"не разобран ответ судьи: {out[:100]}"
 
 
-def evaluate(searcher, g, k):
+async def evaluate(graph, searcher, g, k):
     started = time.time()
     record = {"id": g["id"], "set": g.get("set", "v1"), "category": g["category"], "answerable": g["answerable"], "question": g["question"]}
     try:
-        text, sources, query = answer(searcher, g["question"], g["history"], k=k)
-        text = plain(text)
-        score, reason = judge(g, text)
+        state = await run_assistant(graph, searcher, g["question"], g["history"], k=k)
+        text = plain(state["text"])
+        score, reason = await judge(g, text)
     except Exception as e:
         return {**record, "error": repr(e), "score": None}
     files = {f.split("/")[-1] for f in g["source_files"]}
-    cited = {chunk_id.split("#")[0].split("/")[-1] for s in sources for chunk_id in s["chunk_ids"]}
-    return {**record, "tools": getattr(sources, "tool_calls", None), "answer": text, "query": query, "score": score, "reason": reason, "seconds": round(time.time() - started, 1),
+    cited = {chunk_id.split("#")[0].split("/")[-1] for s in state.get("cited", []) for chunk_id in s["chunk_ids"]}
+    return {**record, "tools": state.get("called"), "answer": text, "query": state["query"], "score": score, "reason": reason, "seconds": round(time.time() - started, 1),
             "words_ok": all(squash(w) in squash(text) for w in g["must_contain"]) if g["must_contain"] else None,
             "source_ok": bool(files & cited) if files else None}
 
@@ -97,7 +98,21 @@ def summarize(rows):
             share(flag("words_ok")), share(flag("source_ok")), sum(1 for r in rows if r.get("error")))
 
 
-def main():
+async def run_jobs(job, questions, kept, total):
+    slots = asyncio.Semaphore(WORKERS)
+
+    async def run(question):
+        async with slots:
+            record = await job(question)
+        kept[record["id"]] = record
+        print(f"\r  {len(kept)}/{total}", end="", flush=True)
+
+    async with asyncio.TaskGroup() as group:
+        for question in questions:
+            group.create_task(run(question))
+
+
+async def main():
     only = set(sys.argv[sys.argv.index("--only") + 1].split(",")) if "--only" in sys.argv else set()
     wanted = {a for a in sys.argv[1:] if not a.startswith("--") and "," not in a and a not in only}
     mode = "answers_only" if only else "answers"
@@ -106,36 +121,35 @@ def main():
         gold = [json.loads(line) for line in f if line.strip()]
     gold = [g for g in gold if (not wanted or g.get("set", "v1") in wanted) and (not only or g["id"] in only)]
 
-    started, rows = time.time(), []
+    started = time.time()
     kept = {}
     if "--resume" in sys.argv and os.path.exists(DETAILS):
         with open(DETAILS, encoding="utf-8") as f:
             kept = {r["id"]: r for r in (json.loads(line) for line in f if line.strip()) if not r.get("error")}
         print(f"Из прошлого прогона берём {len(kept)} готовых ответов, остальные считаем заново")
-    if "--rejudge" in sys.argv:
-        with open(DETAILS, encoding="utf-8") as f:
-            saved = {r["id"]: r for r in (json.loads(line) for line in f if line.strip())}
+    with track_usage() as usage:
+        if "--rejudge" in sys.argv:
+            with open(DETAILS, encoding="utf-8") as f:
+                saved = {r["id"]: r for r in (json.loads(line) for line in f if line.strip())}
 
-        def rejudge(g):
-            r = dict(saved[g["id"]])
-            if r.get("answer") is not None:
-                r["score"], r["reason"] = judge(g, r["answer"])
-            return r
-        job = rejudge
-    else:
-        searcher = Searcher()
-        job = lambda g: evaluate(searcher, g, K)
-    todo = [g for g in gold if g["id"] not in kept and ("--rejudge" not in sys.argv or g["id"] in saved)]
-    with ThreadPoolExecutor(WORKERS) as pool:
-        for r in pool.map(job, todo):
-            kept[r["id"]] = r
-            print(f"\r  {len(kept)}/{len(gold)}", end="", flush=True)
+            async def rejudge(g):
+                r = dict(saved[g["id"]])
+                if r.get("answer") is not None:
+                    r["score"], r["reason"] = await judge(g, r["answer"])
+                return r
+            todo = [g for g in gold if g["id"] not in kept and g["id"] in saved]
+            await run_jobs(rejudge, todo, kept, len(gold))
+        else:
+            todo = [g for g in gold if g["id"] not in kept]
+            graph = await load_assistant()
+            async with open_searcher() as searcher:
+                await run_jobs(lambda g: evaluate(graph, searcher, g, K), todo, kept, len(gold))
     print()
     rows = [kept[g["id"]] for g in gold if g["id"] in kept]
 
     lines = [f"# Оценка ответов ({time.strftime('%Y-%m-%d %H:%M')})", "",
              f"Вопросов: {len(rows)}, модель ответов: {LLM_MODEL}, судья: {JUDGE_MODEL}, источников в контексте: {K}. Время {time.time() - started:.0f} с, "
-             f"токенов {USAGE['prompt_tokens']} на входе и {USAGE['completion_tokens']} на выходе.", "",
+             f"токенов {usage['prompt_tokens']} на входе и {usage['completion_tokens']} на выходе.", "",
              "Судья: 2 — верно, 1 — частично, 0 — неверно (средний балл из 2). «Слова» — доля ответов, где есть все строки из must_contain; "
              "«источник» — доля ответов, ссылающихся на нужную страницу.", "",
              "| Набор: группа | Вопросов | Судья (из 2) | Верных | Неверных | Слова | Источник | Ошибок |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
@@ -162,4 +176,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

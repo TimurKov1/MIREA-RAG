@@ -1,52 +1,73 @@
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import cache
 
-from rag.tracing import ENABLED
+from langchain_deepseek import ChatDeepSeek
+from langchain_openai import ChatOpenAI
 
-if ENABLED:
-    from langfuse.openai import OpenAI
-else:
-    from openai import OpenAI
+from rag.tracing import langchain_callbacks
 
 API_URL = "https://polza.ai/api/v1"
-API_KEY = os.environ.get("LLM_API_KEY")
-LLM_MODEL = "deepseek/deepseek-v4-flash"
-LLM_EXTRA = {"reasoning": {"enabled": False}}
+LLM_MODEL = "deepseek-flash"
 MAX_ANSWER_TOKENS = 4000
-USAGE = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
-
-_client = None
+request_usage = ContextVar("request_usage", default=None)
 
 
-def client():
-    global _client
-    if _client is None:
-        if not API_KEY:
-            raise RuntimeError("Не задана переменная окружения LLM_API_KEY")
-        _client = OpenAI(base_url=API_URL, api_key=API_KEY, max_retries=4)
-    return _client
+@cache
+def deepseek_model():
+    return ChatDeepSeek(
+        model=LLM_MODEL,
+        temperature=0.0,
+        timeout=300.0,
+        max_retries=2,
+        max_tokens=MAX_ANSWER_TOKENS,
+        extra_body={"thinking": {"type": "disabled"}},
+        callbacks=langchain_callbacks(),
+    )
 
 
-def chat(messages, temperature=0.0, timeout=300.0, model=None, extra=None):
-    model = model or LLM_MODEL
-    if extra is None:
-        extra = LLM_EXTRA if model == LLM_MODEL else {}
-    r = client().chat.completions.create(model=model, messages=messages, temperature=temperature, max_tokens=MAX_ANSWER_TOKENS,
-                                         timeout=timeout, extra_body=extra or None)
-    USAGE["calls"] += 1
-    if r.usage:
-        USAGE["prompt_tokens"] += r.usage.prompt_tokens
-        USAGE["completion_tokens"] += r.usage.completion_tokens
-    return re.sub(r"<think>.*?</think>", "", (r.choices[0].message.content or ""), flags=re.S).strip()
+@cache
+def polza_model(model):
+    return ChatOpenAI(
+        model=model,
+        base_url=API_URL,
+        api_key=os.environ["LLM_API_KEY"],
+        temperature=0.0,
+        timeout=300.0,
+        max_retries=4,
+        use_responses_api=False,
+        extra_body={"max_tokens": MAX_ANSWER_TOKENS},
+        callbacks=langchain_callbacks(),
+    )
 
 
-def chat_tools(messages, tools, temperature=0.0, timeout=300.0, model=None):
-    """Запрос с инструментами: возвращает сообщение модели (в нём либо текст, либо tool_calls)."""
-    model = model or LLM_MODEL
-    r = client().chat.completions.create(model=model, messages=messages, tools=tools, temperature=temperature, max_tokens=MAX_ANSWER_TOKENS,
-                                         timeout=timeout, extra_body=LLM_EXTRA if model == LLM_MODEL else None)
-    USAGE["calls"] += 1
-    if r.usage:
-        USAGE["prompt_tokens"] += r.usage.prompt_tokens
-        USAGE["completion_tokens"] += r.usage.completion_tokens
-    return r.choices[0].message
+@contextmanager
+def track_usage():
+    counts = {"prompt_tokens": 0, "completion_tokens": 0}
+    token = request_usage.set(counts)
+    try:
+        yield counts
+    finally:
+        request_usage.reset(token)
+
+
+def record_usage(message):
+    usage = message.usage_metadata
+    if usage:
+        add_usage(usage.get("input_tokens", 0), usage.get("output_tokens", 0))
+
+
+def add_usage(prompt_tokens, completion_tokens):
+    counts = request_usage.get()
+    if counts is not None:
+        counts["prompt_tokens"] += prompt_tokens
+        counts["completion_tokens"] += completion_tokens
+
+
+async def chat(messages, *, model=None):
+    model = deepseek_model() if model is None else model
+    response = await model.ainvoke(messages)
+    record_usage(response)
+    return re.sub(r"<think>.*?</think>", "", response.text, flags=re.S).strip()

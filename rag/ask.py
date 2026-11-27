@@ -1,14 +1,12 @@
 import re
-import sys
-import time
 
-from rag import guard, tracing
-from rag.llm import USAGE, chat
-from rag.rerank import rerank
-from rag.search import Searcher
+from rag import tracing
+from rag.llm import chat, track_usage
 from rag.tracing import observe
 
 K = 5
+HISTORY_TURNS = 3
+CITATION = re.compile(r"\[(\d+)\]")
 
 SYSTEM = """Ты — помощник приёмной комиссии РТУ МИРЭА. Отвечай на вопрос абитуриента только по источникам, приведённым в сообщении.
 
@@ -50,11 +48,9 @@ REWRITE_SYSTEM = """Ты переписываешь вопросы для пои
 - Если из диалога нельзя понять, о чём речь, верни вопрос без изменений.
 - Выведи только одну строку: переписанный вопрос."""
 
-HISTORY_TURNS = 3
-
 
 @observe(name="rewrite")
-def rewrite(question, history):
+async def rewrite(question, history):
     """Делает из вопроса-продолжения самостоятельный вопрос для поиска. Без истории возвращает вопрос как есть."""
     if not history:
         return question
@@ -63,61 +59,36 @@ def rewrite(question, history):
         who = "Пользователь" if m["role"] == "user" else "Ассистент"
         lines.append(f"{who}: {m['content'][:400]}")
     prompt = "Диалог:\n" + "\n".join(lines) + f"\n\nПоследний вопрос пользователя: {question}\n\nПереписанный вопрос:"
-    new = chat([{"role": "system", "content": REWRITE_SYSTEM}, {"role": "user", "content": prompt}])
-    new = new.strip().splitlines()[0].strip().strip("«»\"'").strip() if new.strip() else ""
-    return new if new and len(new) <= 3 * len(question) + 200 else question
+    new = await chat([{"role": "system", "content": REWRITE_SYSTEM}, {"role": "user", "content": prompt}])
+    lines = new.strip().splitlines()
+    rewritten = lines[0].strip().strip("«»\"'").strip() if lines else ""
+    return rewritten if 0 < len(rewritten) <= 3 * len(question) + 200 else question
 
 
-def group_sources(results):
-    groups = {}
-    for r in results:
-        c = r["chunk"]
-        groups.setdefault(c["id"].split("#")[0], []).append(c)
-    sources = []
-    for file, chunks in groups.items():
-        chunks.sort(key=lambda c: int(c["id"].split("#")[1]))
-        head, bodies = chunks[0]["text"].split("\n\n", 1)[0], [c["text"].split("\n\n", 1)[1] for c in chunks]
-        sources.append({"title": chunks[0]["title"], "place": chunks[0]["url"] or "сводка по данным priem.mirea.ru",
-                        "text": head + "\n\n" + "\n\n".join(bodies), "chunk_ids": [c["id"] for c in chunks]})
-    return sources
-
-
-def build_messages(question, sources):
-    body = "\n\n".join(f"[{n}] {s['text']}" for n, s in enumerate(sources, 1))
-    return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": f"Источники:\n\n{body}\n\nВопрос: {question}"}]
-
-
-CANDIDATES = 20
+def build_messages(question, sources, *, system=SYSTEM, suffix=""):
+    body = "\n\n".join(f"[{n}] {source['text']}" for n, source in enumerate(sources, 1))
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": f"Источники:\n\n{body}\n\nВопрос: {question}{suffix}"},
+    ]
 
 
 def tidy(text, sources):
-    order = []
-    for n in re.findall(r"\[(\d+)\]", text):
-        if 0 < int(n) <= len(sources) and int(n) not in order:
-            order.append(int(n))
-    new = {old: i for i, old in enumerate(order, 1)}
-    text = re.sub(r"\[(\d+)\]", lambda m: f"[{new[int(m[1])]}]" if int(m[1]) in new else "", text)
+    numbers = {}
+    for match in CITATION.finditer(text):
+        number = int(match[1])
+        if 0 < number <= len(sources):
+            numbers.setdefault(number, len(numbers) + 1)
+
+    def renumber(match):
+        number = numbers.get(int(match[1]))
+        return f"[{number}]" if number is not None else ""
+
+    text = CITATION.sub(renumber, text)
     text = re.sub(r"(\[\d+\])(?:\s*\1)+", r"\1", text)
-    if len(order) == 1:
+    if len(numbers) == 1:
         text = re.sub(r"\s*\[1\]", "", text).rstrip() + " [1]"
-    return text, [sources[n - 1] for n in order]
-
-
-def answer(searcher, question, history=None, k=K):
-    """Отвечает агент с инструментами (rag/agent.py); если он сбоит, то обычным способом: ищет фрагменты, склеивает их по файлам в источники
-    и просит модель ответить по ним.
-    history — предыдущие реплики [{"role": "user"/"assistant", "content": …}]: по ним вопрос-продолжение превращается в
-    самостоятельный (rewrite). Возвращает (текст ответа, источники, вопрос, по которому искали): в источниках только
-    те, на которые ссылается ответ, номера совпадают с номерами в тексте."""
-    from rag.agent import agent_answer
-    try:
-        return agent_answer(searcher, question, history, k)
-    except Exception:
-        pass
-    query = rewrite(question, history)
-    sources = group_sources(rerank(query, searcher.search(query, k=CANDIDATES), top=k))
-    text, cited = tidy(chat(build_messages(query, sources)), sources)
-    return text, cited, query
+    return text, [sources[number - 1] for number in numbers]
 
 
 def plain(text):
@@ -129,52 +100,12 @@ def format_sources(sources):
     return "\n".join(f"  [{n}] {s['title']} — {s['place']}" for n, s in enumerate(sources, 1))
 
 
-def respond(searcher, user, question, history=None):
-    """Ответ пользователю с защитой и журналом. Вся работа записывается в Langfuse одной трассой (если трассировка включена)."""
-    with tracing.session(user, "respond"):
-        return _respond(searcher, user, question, history)
-
-
 @observe(name="respond", capture_input=False, capture_output=False)
-def _respond(searcher, user, question, history):
-    tracing.annotate(input=question)
-    problem = guard.check(user, question)
-    if problem:
-        guard.log(user=user, question=question, blocked=problem)
-        tracing.annotate(output=problem, metadata={"blocked": True})
-        return problem, [], question
-    started, before = time.time(), dict(USAGE)
-    try:
-        text, found, query = answer(searcher, question, history)
-    except Exception as e:
-        guard.log(user=user, question=question, error=repr(e))
-        tracing.annotate(level="ERROR", status_message=repr(e))
-        return "Сервис временно недоступен, попробуйте позже.", [], question
-    if not text.strip():
-        guard.log(user=user, question=question, query=query, error="пустой ответ модели", seconds=round(time.time() - started, 1),
-                  prompt_tokens=USAGE["prompt_tokens"] - before["prompt_tokens"], completion_tokens=USAGE["completion_tokens"] - before["completion_tokens"])
-        return "Не удалось сформулировать ответ. Попробуйте переформулировать вопрос.", [], query
-    guard.log(user=user, question=question, query=query, answer=plain(text), sources=format_sources(found), seconds=round(time.time() - started, 1),
-              prompt_tokens=USAGE["prompt_tokens"] - before["prompt_tokens"], completion_tokens=USAGE["completion_tokens"] - before["completion_tokens"])
-    tracing.annotate(output=plain(text), metadata={"query": query, "sources": [s["title"] for s in found]})
-    return text, found, query
+async def respond(graph, searcher, user, question, history=None):
+    """Запускает граф для пользователя с лимитами, журналом и трассировкой."""
+    from rag.agent import run_assistant
 
-
-if __name__ == "__main__":
-    searcher = Searcher()
-    if len(sys.argv) > 1:
-        text, found, query = respond(searcher, "cli", " ".join(sys.argv[1:]))
-        print(f"\n{plain(text)}" + (f"\n\nИсточники:\n{format_sources(found)}" if found else ""))
-    else:
-        history = []
-        while True:
-            q = input("\nВопрос (пустая строка — выход, /new — новый диалог): ").strip()
-            if not q:
-                break
-            if q == "/new":
-                history = []
-                print("История очищена.")
-                continue
-            text, found, query = respond(searcher, "cli", q, history)
-            print((f"\n(ищу по: {query})" if query != q else "") + f"\n{plain(text)}" + (f"\n\nИсточники:\n{format_sources(found)}" if found else ""))
-            history += [{"role": "user", "content": q}, {"role": "assistant", "content": plain(text)}]
+    with tracing.session(user, "respond"), track_usage():
+        tracing.annotate(input=question)
+        state = await run_assistant(graph, searcher, question, history, user=user)
+    return state["text"], state.get("cited", []), state["query"]

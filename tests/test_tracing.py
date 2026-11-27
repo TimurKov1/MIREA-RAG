@@ -20,6 +20,6 @@ def test_observe_is_transparent_in_both_forms():
 def test_helpers_do_nothing_when_disabled():
     with tracing.session("u1", "respond"):
         tracing.annotate(output="x")
-    assert tracing.current_trace_id() is None
-    tracing.score("t", "like", 1)
-    tracing.flush()
+    assert tracing.langchain_callbacks() == []
+    with tracing.embedding_observation("baai/bge-m3", ["x"]) as observation:
+        assert observation is None

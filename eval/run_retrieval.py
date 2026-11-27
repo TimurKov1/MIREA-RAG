@@ -12,13 +12,14 @@ eval/golden.jsonl (сравнение без учёта пробелов). Ме�
 Запуск из корня проекта:   python -m eval.run_retrieval
 Результат: таблица в консоли и в файле eval/results/retrieval.md (перезаписывается).
 """
+import asyncio
 import json
 import os
 import re
 import time
 from collections import defaultdict
 
-from rag.search import ALPHA, Searcher
+from rag.search import ALPHA, open_searcher
 
 GOLD = "eval/golden_v3.jsonl"
 REPORT = "eval/results/retrieval_v2.md"
@@ -51,14 +52,14 @@ def summarize(places):
     return {"n": n, "r1": ok(1), "r5": ok(5), "r10": ok(10), "mrr": sum(1 / p for p in places if p) / n}
 
 
-def main():
+async def main():
     with open(GOLD, encoding="utf-8") as f:
         gold = [json.loads(line) for line in f if line.strip()]
     questions = [g for g in gold if g["answerable"] and g["category"] != "followup"]
 
     report = REPORT
-    searcher = Searcher()
-    places = [first_place(searcher.search(g["question"], k=DEPTH), g) for g in questions]
+    async with open_searcher() as searcher:
+        places = [first_place(await searcher.search(g["question"], k=DEPTH), g) for g in questions]
 
     by_category = defaultdict(list)
     for p, g in zip(places, questions):
@@ -102,4 +103,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

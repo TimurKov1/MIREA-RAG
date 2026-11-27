@@ -1,62 +1,87 @@
-from rag.tools import CountProgramsArgs, FindProgramsArgs
+from unittest.mock import AsyncMock
+
+import pytest
+
+from rag import mcp_server
+from rag.tool_results import ToolResult, register_source, render_tool_result
+
+pytestmark = pytest.mark.anyio
 
 
-def test_find_programs_filters_and_sorts(tools):
-    out = tools.find_programs(FindProgramsArgs(level="бакалавриат", sort_by="budget_places", descending=True, limit=2))
+async def call(tools, name, arguments):
+    tool = next(tool for tool in tools if tool.name == name)
+    reply = await tool.ainvoke({"name": name, "id": "test", "args": arguments, "type": "tool_call"})
+    assert reply.status == "success"
+    result = ToolResult.model_validate(reply.artifact["structured_content"])
+    sources = []
+    return render_tool_result(result, sources), sources
+
+
+async def test_find_programs_filters_and_sorts(mcp_tools, program_data):
+    out, _ = await call(mcp_tools, "find_programs", {
+        "filters": {"level": "бакалавриат"}, "sort_by": "budget_places", "descending": True, "limit": 2,
+    })
     assert "Найдено программ: 3" in out and "показано 2" in out
     assert out.index("Системная и программная инженерия") < out.index("Анализ данных")
     assert "Разработка игр" not in out
 
 
-def test_find_programs_numeric_condition(tools):
-    out = tools.find_programs(FindProgramsArgs(min_pass_budget=275))
+async def test_find_programs_numeric_condition(mcp_tools, program_data):
+    out, _ = await call(mcp_tools, "find_programs", {"filters": {"min_pass_budget": 275}})
     assert "Анализ данных" in out and "Разработка игр" not in out
 
 
-def test_find_programs_nothing(tools):
-    assert tools.find_programs(FindProgramsArgs(city="Омск")).startswith("Не найдено")
+async def test_find_programs_nothing(mcp_tools, program_data):
+    out, _ = await call(mcp_tools, "find_programs", {"filters": {"city": "Омск"}})
+    assert out.startswith("Не найдено")
 
 
-def test_count_programs_total_and_groups(tools):
-    assert "Программ с такими условиями: 4." == tools.count_programs(CountProgramsArgs())
-    grouped = tools.count_programs(CountProgramsArgs(group_by="level"))
+async def test_count_programs_total_and_groups(mcp_tools, program_data):
+    total, _ = await call(mcp_tools, "count_programs", {})
+    grouped, _ = await call(mcp_tools, "count_programs", {"group_by": "level"})
+    assert total == "Программ с такими условиями: 4."
     assert "- бакалавриат: 3" in grouped and "- магистратура: 1" in grouped
 
 
-def test_count_directions_differs_from_programs(tools):
-    assert "Направлений подготовки с такими условиями: 3." == tools.count_programs(CountProgramsArgs(count="directions"))
+async def test_count_directions_differs_from_programs(mcp_tools, program_data):
+    out, _ = await call(mcp_tools, "count_programs", {"count": "directions"})
+    assert out == "Направлений подготовки с такими условиями: 3."
 
 
-def test_get_program_by_code_and_ambiguity(tools):
-    assert "Системная и программная инженерия" in tools.call("get_program", {"query": "09.03.04 системная"})
-    assert "Анализ данных" in tools.call("get_program", {"query": "анализ данных", "level": "магистратура"})
-    ambiguous = tools.call("get_program", {"query": "анализ данных"})
+async def test_get_program_by_code_and_ambiguity(mcp_tools, program_data):
+    by_code, _ = await call(mcp_tools, "get_program", {"query": "09.03.04 системная"})
+    masters, _ = await call(mcp_tools, "get_program", {"query": "анализ данных", "level": "магистратура"})
+    ambiguous, _ = await call(mcp_tools, "get_program", {"query": "анализ данных"})
+    assert "Системная и программная инженерия" in by_code
+    assert "Анализ данных" in masters
     assert "магистратура" in ambiguous and "бакалавриат" in ambiguous
 
 
-def test_compare_programs(tools):
-    out = tools.call("compare_programs", {"names": ["разработка игр", "системная и программная инженерия"]})
+async def test_compare_programs(mcp_tools, program_data):
+    out, _ = await call(mcp_tools, "compare_programs", {"names": ["разработка игр", "системная и программная инженерия"]})
     assert "Разработка игр" in out and "Системная" in out
 
 
-def test_sources_are_numbered_without_duplicates(tools):
-    first = tools.register("A", "https://a")
-    assert tools.register("B", "https://b") == 2
-    assert tools.register("A again", "https://a") == first == 1
-    assert len(tools.sources) == 2
+def test_sources_are_numbered_without_duplicates():
+    sources = []
+    first = register_source(sources, {"title": "A", "place": "https://a"})
+    assert register_source(sources, {"title": "B", "place": "https://b"}) == 2
+    assert register_source(sources, {"title": "A again", "place": "https://a"}) == first == 1
+    assert len(sources) == 2
 
 
-def test_call_validates_arguments(tools):
-    assert "Ошибка в аргументах" in tools.call("find_programs", {"limit": 1000})
-    assert "Ошибка в аргументах" in tools.call("find_programs", "не json")
-    assert "Неизвестный инструмент" in tools.call("drop_database", {})
+async def test_search_docs_returns_sources(mcp_tools, monkeypatch):
+    source = {"title": "Страница", "place": "https://x/doc", "text": "текст про стипендии [2026]", "chunk_ids": ["pages/x.md#0"]}
+    retrieve = AsyncMock(return_value=[source])
+    monkeypatch.setattr(mcp_server, "retrieve", retrieve)
+    out, sources = await call(mcp_tools, "search_docs", {"query": "стипендия", "k": 3})
+    assert out == "[1] текст про стипендии [2026]" and sources == [source]
+    assert retrieve.await_args.args[1:] == ("стипендия", 3)
 
 
-def test_search_docs_registers_sources(tools):
-    out = tools.call("search_docs", {"query": "стипендия"})
-    assert "стипендия" in out and tools.sources[-1]["place"] == "https://x/doc"
-
-
-def test_schemas_describe_all_tools(tools):
-    names = {s["function"]["name"] for s in tools.schemas()}
+async def test_schemas_describe_all_tools(mcp_tools):
+    names = {tool.name for tool in mcp_tools}
     assert names == {"find_programs", "count_programs", "get_program", "compare_programs", "search_docs"}
+    for tool in mcp_tools:
+        assert tool.description
+        assert "runtime" not in tool.args_schema["properties"]

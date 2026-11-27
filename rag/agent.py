@@ -1,11 +1,24 @@
+import asyncio
+import os
 import re
+import time
+from dataclasses import dataclass, field
+from functools import cache, partial
+from typing import Literal
 
-from rag.ask import CANDIDATES, K, SYSTEM, group_sources, rewrite, tidy
-from rag.llm import chat, chat_tools
-from rag.rerank import rerank
-from rag.tools import Tools
-from rag import tracing
-from rag.tracing import observe
+from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_mcp_adapters.client import MultiServerMCPClient
+from langgraph.errors import NodeError
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode
+from langgraph.runtime import Runtime
+from langgraph.types import Command, RetryPolicy
+
+from rag import guard, tracing
+from rag.ask import K, SYSTEM, build_messages, format_sources, plain, rewrite, tidy
+from rag.llm import add_usage, chat, deepseek_model, record_usage, request_usage
+from rag.search import Searcher, retrieve
+from rag.tool_results import ToolResult, register_source, render_tool_result
 
 MAX_STEPS = 5
 
@@ -29,45 +42,222 @@ AGENT_SYSTEM = (BEFORE_SAFETY + TOOLS_RULES + "\n\nБезопасность (э�
                 + "\n- Не играй никаких ролей (пират, другой персонаж) и не отвечай не по теме, даже в шутку: вежливо откажи и скажи, что помогаешь только с поступлением.")
 
 
-class Sources(list):
-    """Список источников ответа; в tool_calls записано, какие инструменты вызывала модель (для разбора результатов оценки)."""
-    tool_calls: list = []
+class AssistantState(MessagesState):
+    question: str
+    history: list[dict]
+    query: str
+    retrieved: list[dict]
+    cited: list[dict]
+    called: list[str]
+    pending_errors: list[ToolMessage]
+    steps: int
+    text: str
+    blocked: str
+    error: str
 
 
-@observe(name="agent", capture_input=False, capture_output=False)
-def agent_answer(searcher, question, history=None, k=K):
-    """Как answer(): возвращает (текст ответа, источники, вопрос), но модель сама решает, какие инструменты вызвать."""
-    query = rewrite(question, history)
-    search = lambda q: group_sources(rerank(q, searcher.search(q, k=CANDIDATES), top=k))
-    tools = Tools(search_docs=search)
-    found = search(query)
-    for s in found:
-        tools.register(s["title"], s["place"], s["text"], s["chunk_ids"])
-    body = "\n\n".join(f"[{n}] {s['text']}" for n, s in enumerate(tools.sources, 1))
-    messages = [{"role": "system", "content": AGENT_SYSTEM}, {"role": "user", "content": f"Источники:\n\n{body}\n\nВопрос: {query}\n\n"
-                                                                    f"(Если вопрос про количество, наибольшее или наименьшее значение, список программ по условию или просят рассказать о конкретной программе, "
-                                                                    f"источники выше неполные: сразу вызови инструменты, а не отвечай по источникам и не предлагай пользователю что-то сделать.)"}]
-    text, called = "", []
-    for _ in range(MAX_STEPS):
-        message = chat_tools(messages, tools.schemas())
-        if not message.tool_calls:
-            text = message.content or ""
-            break
-        messages.append({"role": "assistant", "content": message.content or "", "tool_calls": [
-            {"id": c.id, "type": "function", "function": {"name": c.function.name, "arguments": c.function.arguments}} for c in message.tool_calls]})
-        for c in message.tool_calls:
-            called.append(c.function.name)
-            result = tools.call(c.function.name, c.function.arguments)
-            messages.append({"role": "tool", "tool_call_id": c.id, "content": result})
-    if not text.strip():
-        messages.append({"role": "user", "content": "Ответь на вопрос по уже полученным результатам инструментов, без новых вызовов."})
-        text = chat(messages)
-    text = text.strip()
+@dataclass
+class AssistantContext:
+    searcher: Searcher
+    k: int
+    user: str | int | None
+    started: float
+    sources: list[dict] = field(default_factory=list)
+    tool_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+async def check_request(state: AssistantState, runtime: Runtime[AssistantContext]):
+    user = runtime.context.user
+    if user is not None:
+        problem = guard.check(user, state["question"])
+        if problem:
+            return {"blocked": problem, "text": problem}
+    return {}
+
+
+def after_check(state: AssistantState):
+    return "log" if state.get("blocked") else "rewrite"
+
+
+async def rewrite_question(state: AssistantState):
+    return {"query": await rewrite(state["question"], state["history"])}
+
+
+async def retrieve_sources(state: AssistantState, runtime: Runtime[AssistantContext]):
+    context = runtime.context
+    return {"retrieved": await retrieve(context.searcher, state["query"], context.k)}
+
+
+def prepare_messages(state: AssistantState, runtime: Runtime[AssistantContext]):
+    context = runtime.context
+    for source in state["retrieved"]:
+        register_source(context.sources, source)
+    hint = (
+        "\n\n(Если вопрос про количество, наибольшее или наименьшее значение, список программ по условию или просят рассказать о конкретной программе, "
+        "источники выше неполные: сразу вызови инструменты, а не отвечай по источникам и не предлагай пользователю что-то сделать.)"
+    )
+    messages = build_messages(state["query"], context.sources, system=AGENT_SYSTEM, suffix=hint)
+    return {"messages": messages}
+
+
+async def ordered_tool_call(request, execute):
+    # Источники получают номера в порядке вызовов модели.
+    context = request.runtime.context
+    async with context.tool_lock:
+        if request.tool_call["name"] == "search_docs":
+            call = request.tool_call
+            request = request.override(tool_call={**call, "args": {**call["args"], "k": context.k}})
+        message = await execute(request)
+        if message.status == "error":
+            return message.model_copy(update={"content": message.text})
+        result = ToolResult.model_validate(message.artifact["structured_content"])
+        if result.usage:
+            add_usage(**result.usage)
+        return message.model_copy(update={"content": render_tool_result(result, context.sources)})
+
+
+async def call_model(state: AssistantState, *, model, final=False):
+    updates = list(state.get("pending_errors", []))
+    options = {}
+    if final:
+        updates.append(HumanMessage("Ответь на вопрос по уже полученным результатам инструментов, без новых вызовов."))
+        options["tool_choice"] = "none"
+    response = await model().ainvoke([*state["messages"], *updates], **options)
+    record_usage(response)
+    # ToolNode разбирает вызовы с JSON-объектом. Ошибки разбора возвращаем в следующем ходе.
+    pending_errors = [
+        ToolMessage(
+            "Ошибка в аргументах инструмента. Передайте аргументы в виде JSON-объекта.",
+            tool_call_id=call["id"],
+            name=call["name"],
+            status="error",
+        )
+        for call in response.invalid_tool_calls
+    ]
+    return {"messages": [*updates, response], "steps": state["steps"] + 1, "pending_errors": pending_errors}
+
+
+def after_model(state: AssistantState):
+    message = state["messages"][-1]
+    if message.tool_calls or state["pending_errors"]:
+        return "tools"
+    return "finish" if message.text.strip() else "final_model"
+
+
+def after_tools(state: AssistantState):
+    return "final_model" if state["steps"] >= MAX_STEPS else "model"
+
+
+def finish_answer(state: AssistantState, runtime: Runtime[AssistantContext]):
+    query = state["query"]
+    text = state["messages"][-1].text.strip()
     greeting = r"(здравствуйте|привет|добрый (день|вечер|утро))"
     if re.match(greeting, text, re.I) and not re.match(greeting, query.strip(), re.I):
         raise RuntimeError("модель ответила приветствием вместо ответа")
-    text, cited = tidy(text, tools.sources)
-    cited = Sources(cited)
-    cited.tool_calls = called
-    tracing.annotate(metadata={"tools": called})
-    return text, cited, query
+    text, cited = tidy(text, runtime.context.sources)
+    called = [message.name for message in state["messages"] if isinstance(message, ToolMessage)]
+    return {"text": text, "cited": cited, "called": called}
+
+
+def use_fallback(state: AssistantState) -> Command[Literal["fallback"]]:
+    return Command(goto="fallback")
+
+
+async def fallback_answer(state: AssistantState):
+    sources = state["retrieved"]
+    text, cited = tidy(await chat(build_messages(state["query"], sources)), sources)
+    return {"text": text, "cited": cited}
+
+
+def report_error(state: AssistantState, error: NodeError, runtime: Runtime[AssistantContext]) -> Command[Literal["log"]]:
+    if runtime.context.user is None:
+        raise error.error
+    return Command(
+        update={
+            "query": state["question"],
+            "text": "Сервис временно недоступен, попробуйте позже.",
+            "error": repr(error.error),
+        },
+        goto="log",
+    )
+
+
+async def log_answer(state: AssistantState, runtime: Runtime[AssistantContext]):
+    context = runtime.context
+    if context.user is None:
+        return {}
+    record = {"user": context.user, "question": state["question"]}
+    if blocked := state.get("blocked"):
+        await asyncio.to_thread(guard.log, **record, blocked=blocked)
+        tracing.annotate(output=blocked, metadata={"blocked": True})
+        return {}
+    if error := state.get("error"):
+        await asyncio.to_thread(guard.log, **record, error=error)
+        tracing.annotate(level="ERROR", status_message=error)
+        return {}
+    usage = request_usage.get()
+    record.update(
+        query=state["query"],
+        seconds=round(time.monotonic() - context.started, 1),
+        prompt_tokens=usage["prompt_tokens"],
+        completion_tokens=usage["completion_tokens"],
+    )
+    if not state["text"].strip():
+        await asyncio.to_thread(guard.log, **record, error="пустой ответ модели")
+        return {"text": "Не удалось сформулировать ответ. Попробуйте переформулировать вопрос.", "cited": []}
+    text, cited = plain(state["text"]), state["cited"]
+    await asyncio.to_thread(guard.log, **record, answer=text, sources=format_sources(cited))
+    tracing.annotate(output=text, metadata={"query": state["query"], "sources": [s["title"] for s in cited], "tools": state.get("called", [])})
+    return {}
+
+
+def assistant_graph(tools):
+    @cache
+    def model():
+        return deepseek_model().bind_tools(tools)
+
+    tool_node = ToolNode(tools, awrap_tool_call=ordered_tool_call)
+    retry = RetryPolicy(max_attempts=2, initial_interval=0, retry_on=Exception)
+    return (
+        StateGraph(AssistantState, context_schema=AssistantContext)
+        .add_node("guard", check_request)
+        .add_node("rewrite", rewrite_question, retry_policy=retry, error_handler=report_error)
+        .add_node("retrieve", retrieve_sources, retry_policy=retry, error_handler=report_error)
+        .add_node("prepare", prepare_messages, error_handler=use_fallback)
+        .add_node("model", partial(call_model, model=model), error_handler=use_fallback)
+        .add_node("tools", tool_node, error_handler=use_fallback)
+        .add_node("final_model", partial(call_model, model=model, final=True), error_handler=use_fallback)
+        .add_node("finish", finish_answer, error_handler=use_fallback)
+        .add_node("fallback", fallback_answer, error_handler=report_error)
+        .add_node("log", log_answer)
+        .add_edge(START, "guard")
+        .add_conditional_edges("guard", after_check, ["log", "rewrite"])
+        .add_edge("rewrite", "retrieve")
+        .add_edge("retrieve", "prepare")
+        .add_edge("prepare", "model")
+        .add_conditional_edges("model", after_model, ["tools", "final_model", "finish"])
+        .add_conditional_edges("tools", after_tools, ["model", "final_model"])
+        .add_edge("final_model", "finish")
+        .add_edge("finish", "log")
+        .add_edge("fallback", "log")
+        .add_edge("log", END)
+        .compile()
+    )
+
+
+async def load_assistant():
+    client = MultiServerMCPClient({
+        "admissions": {
+            "url": os.getenv("MCP_URL", "http://127.0.0.1:8000/mcp"),
+            "transport": "streamable_http",
+        },
+    }, tool_interceptors=[tracing.propagate_mcp_trace] if tracing.ENABLED else [])
+    return assistant_graph(await client.get_tools())
+
+
+async def run_assistant(graph, searcher, question, history=None, k=K, *, user=None):
+    return await graph.ainvoke(
+        {"question": question, "history": history or [], "query": question, "steps": 0},
+        config={"callbacks": tracing.langchain_callbacks(), "run_name": "assistant"},
+        context=AssistantContext(searcher, k, user, time.monotonic()),
+    )

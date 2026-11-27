@@ -3,7 +3,7 @@ import os
 import uuid
 from pathlib import Path
 
-from qdrant_client import QdrantClient, models
+from qdrant_client import AsyncQdrantClient, QdrantClient, models
 
 from rag.index import INDEX_PATH, load_index
 
@@ -18,6 +18,10 @@ def connect(path=PATH):
     client = QdrantClient(path=str(path))
     atexit.register(client.close)
     return client
+
+
+def connect_async(path=PATH):
+    return AsyncQdrantClient(url=URL) if URL else AsyncQdrantClient(path=str(path))
 
 
 def point_id(chunk_id):
@@ -39,10 +43,10 @@ def build(index_path=INDEX_PATH, path=PATH):
     client.close()
 
 
-def scroll_all(client):
+async def scroll_all(client):
     points, offset = [], None
     while True:
-        batch, offset = client.scroll(COLLECTION, limit=1000, offset=offset, with_payload=True, with_vectors=False)
+        batch, offset = await client.scroll(COLLECTION, limit=1000, offset=offset, with_payload=True, with_vectors=False)
         points += batch
         if offset is None:
             return points
