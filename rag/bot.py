@@ -1,9 +1,10 @@
 import asyncio
 import logging
 import os
+from contextlib import suppress
 
 from aiogram import Bot, Dispatcher
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import Message
 
@@ -15,6 +16,9 @@ from rag.telegram_format import format_reply
 GREETING = ("Здравствуйте! Я помощник приёмной комиссии РТУ МИРЭА. Задайте вопрос о поступлении: программы, баллы, "
             "стоимость, документы, сроки. Я отвечаю по материалам сайта priem.mirea.ru и указываю источники.\n\n"
             "/new — начать новый разговор.")
+TYPING_INTERVAL = 4.0
+STATUS_DELAY = 1.5
+STATUS_REQUEST_TIMEOUT = 3.0
 
 dp = Dispatcher()
 histories = {}
@@ -32,13 +36,81 @@ async def new(message: Message):
     await message.answer("Начали сначала. Задайте вопрос.")
 
 
-async def send(message: Message, html_text, plain_text):
+async def send(send_text, html_text, plain_text):
     """Отправляет часть ответа с разметкой; если Telegram её не принял, тот же текст без разметки."""
     try:
-        await message.answer(html_text, parse_mode="HTML", disable_web_page_preview=True)
+        await send_text(html_text, parse_mode="HTML", disable_web_page_preview=True)
     except TelegramBadRequest:
         logging.warning("Telegram не принял разметку, отправляю простым текстом")
-        await message.answer(plain_text[:4096], disable_web_page_preview=True)
+        await send_text(plain_text[:4096], disable_web_page_preview=True)
+
+
+async def keep_typing(message: Message):
+    while True:
+        try:
+            await message.bot.send_chat_action(message.chat.id, "typing")
+        except TelegramAPIError:
+            logging.debug("Не удалось обновить индикатор набора", exc_info=True)
+        await asyncio.sleep(TYPING_INTERVAL)
+
+
+class ReplyProgress:
+    def __init__(self, message: Message):
+        self.message = message
+        self.status = None
+        self.text = "Обрабатываю вопрос…"
+        self.changed = asyncio.Event()
+        self.done = asyncio.Event()
+
+    def update(self, text):
+        if text != self.text:
+            self.text = text
+            self.changed.set()
+
+    def stop(self):
+        self.done.set()
+        self.changed.set()
+
+    async def watch(self):
+        try:
+            await asyncio.wait_for(self.done.wait(), timeout=STATUS_DELAY)
+            return
+        except TimeoutError:
+            self.changed.set()
+
+        displayed = None
+        while True:
+            await self.changed.wait()
+            self.changed.clear()
+            if self.done.is_set():
+                return
+            text = self.text
+            if text == displayed:
+                continue
+            try:
+                async with asyncio.timeout(STATUS_REQUEST_TIMEOUT):
+                    if self.status is None:
+                        self.status = await self.message.answer(text)
+                    else:
+                        await self.status.edit_text(text)
+                displayed = text
+            except (TelegramAPIError, TimeoutError):
+                logging.debug("Не удалось обновить сообщение о ходе работы", exc_info=True)
+
+
+async def send_reply(message: Message, text, sources, status):
+    first, *remaining = format_reply(text, sources)
+    if status is None:
+        await send(message.answer, *first)
+    else:
+        try:
+            await send(status.edit_text, *first)
+        except TelegramAPIError:
+            with suppress(TelegramAPIError):
+                await status.delete()
+            await send(message.answer, *first)
+    for part in remaining:
+        await send(message.answer, *part)
 
 
 @dp.message()
@@ -48,11 +120,22 @@ async def handle(message: Message, searcher: Searcher, graph):
         return
     chat_id = message.chat.id
     async with locks.setdefault(chat_id, asyncio.Lock()):
-        await message.bot.send_chat_action(chat_id, "typing")
         history = histories.get(chat_id, [])
-        text, found, _ = await respond(graph, searcher, chat_id, message.text, history)
-        for html_text, plain_text in format_reply(text.strip() or "Не удалось сформулировать ответ.", found):
-            await send(message, html_text, plain_text)
+        progress = ReplyProgress(message)
+        typing = asyncio.create_task(keep_typing(message))
+        status = asyncio.create_task(progress.watch())
+        try:
+            text, found, _ = await respond(graph, searcher, chat_id, message.text, history, on_progress=progress.update)
+        except Exception:
+            logging.exception("Не удалось обработать вопрос")
+            text, found = "Сервис временно недоступен, попробуйте позже.", []
+        finally:
+            progress.stop()
+            typing.cancel()
+            with suppress(asyncio.CancelledError):
+                await typing
+            await status
+        await send_reply(message, text.strip() or "Не удалось сформулировать ответ.", found, progress.status)
         histories[chat_id] = (history + [{"role": "user", "content": message.text}, {"role": "assistant", "content": plain(text)}])[-2 * HISTORY_TURNS:]
 
 

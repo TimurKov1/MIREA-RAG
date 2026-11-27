@@ -1,7 +1,6 @@
 import re
 
 from rag.llm import chat, polza_model
-from rag.tracing import observe
 
 RERANK_MODEL = "mistralai/mistral-small-24b-instruct-2501"
 SNIPPET = 1000
@@ -12,14 +11,16 @@ SYSTEM = """Ты помогаешь искать ответ на вопрос а
 Выведи только номера через запятую, не больше {top}."""
 
 
-@observe(name="rerank", capture_input=False)
 async def rerank(query, results, top=5, model=RERANK_MODEL):
     if len(results) <= 1:
         return results[:top]
     body = "\n\n".join(f"[{i}] {r['chunk']['text'][:SNIPPET]}" for i, r in enumerate(results, 1))
+    messages = [
+        {"role": "system", "content": SYSTEM.format(top=top)},
+        {"role": "user", "content": f"Вопрос: {query}\n\nФрагменты:\n\n{body}"},
+    ]
     try:
-        out = await chat([{"role": "system", "content": SYSTEM.format(top=top)},
-                    {"role": "user", "content": f"Вопрос: {query}\n\nФрагменты:\n\n{body}"}], model=polza_model(model))
+        out = await chat(messages, model=polza_model(model).with_config(run_name="rerank"))
     except Exception:
         return results[:top]
     order = []

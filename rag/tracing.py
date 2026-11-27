@@ -26,7 +26,25 @@ else:
 
 @cache
 def langchain_callbacks():
-    return [CallbackHandler()] if ENABLED else []
+    if not ENABLED:
+        return []
+    handler = CallbackHandler()
+    # Вложенные наблюдения используют контекст текущего узла LangGraph.
+    handler.run_inline = True
+    return [handler]
+
+
+@contextmanager
+def preserve_context():
+    if not ENABLED:
+        yield
+        return
+    # LangChain завершает часть callback-событий в отдельных asyncio-задачах.
+    token = context.attach(context.get_current())
+    try:
+        yield
+    finally:
+        context.detach(token)
 
 
 async def propagate_mcp_trace(request, execute):

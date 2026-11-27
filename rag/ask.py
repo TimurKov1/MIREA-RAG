@@ -49,7 +49,6 @@ REWRITE_SYSTEM = """Ты переписываешь вопросы для пои
 - Выведи только одну строку: переписанный вопрос."""
 
 
-@observe(name="rewrite")
 async def rewrite(question, history):
     """Делает из вопроса-продолжения самостоятельный вопрос для поиска. Без истории возвращает вопрос как есть."""
     if not history:
@@ -101,11 +100,20 @@ def format_sources(sources):
 
 
 @observe(name="respond", capture_input=False, capture_output=False)
-async def respond(graph, searcher, user, question, history=None):
+async def respond(graph, searcher, user, question, history=None, *, on_progress=None):
     """Запускает граф для пользователя с лимитами, журналом и трассировкой."""
     from rag.agent import run_assistant
 
     with tracing.session(user, "respond"), track_usage():
         tracing.annotate(input=question)
-        state = await run_assistant(graph, searcher, question, history, user=user)
+        state = await run_assistant(graph, searcher, question, history, user=user, on_progress=on_progress)
+        if error := state.get("error"):
+            tracing.annotate(level="ERROR", status_message=error)
+        else:
+            metadata = {"blocked": True} if state.get("blocked") else {
+                "query": state["query"],
+                "sources": [source["title"] for source in state.get("cited", [])],
+                "tools": state.get("called", []),
+            }
+            tracing.annotate(output=plain(state["text"]), metadata=metadata)
     return state["text"], state.get("cited", []), state["query"]

@@ -42,8 +42,12 @@ async def test_answer_without_tools(monkeypatch, mcp_tools):
 
 async def test_tool_call_result_goes_back_to_model(monkeypatch, mcp_tools):
     invoke = script(monkeypatch, tool_message("count_programs", {"filters": {"level": "магистратура"}}), AIMessage("Программ магистратуры: 1."))
-    state = await agent.run_assistant(agent.assistant_graph(mcp_tools), SEARCHER, "сколько программ в магистратуре")
+    stages = []
+    state = await agent.run_assistant(
+        agent.assistant_graph(mcp_tools), SEARCHER, "сколько программ в магистратуре", on_progress=stages.append,
+    )
     assert state["called"] == ["count_programs"] and state["text"] == "Программ магистратуры: 1."
+    assert stages == ["Ищу источники…", "Готовлю ответ…", "Проверяю данные…", "Готовлю ответ…"]
     tool = invoke.await_args_list[1].args[0][-1]
     assert isinstance(tool, ToolMessage) and tool.tool_call_id == "c1"
     assert "Программ с такими условиями: 1." in tool.content

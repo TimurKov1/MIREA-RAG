@@ -84,6 +84,7 @@ async def rewrite_question(state: AssistantState):
 
 
 async def retrieve_sources(state: AssistantState, runtime: Runtime[AssistantContext]):
+    runtime.stream_writer("Ищу источники…")
     context = runtime.context
     return {"retrieved": await retrieve(context.searcher, state["query"], context.k)}
 
@@ -104,6 +105,7 @@ async def ordered_tool_call(request, execute):
     # Источники получают номера в порядке вызовов модели.
     context = request.runtime.context
     async with context.tool_lock:
+        request.runtime.stream_writer("Проверяю данные…")
         if request.tool_call["name"] == "search_docs":
             call = request.tool_call
             request = request.override(tool_call={**call, "args": {**call["args"], "k": context.k}})
@@ -116,7 +118,8 @@ async def ordered_tool_call(request, execute):
         return message.model_copy(update={"content": render_tool_result(result, context.sources)})
 
 
-async def call_model(state: AssistantState, *, model, final=False):
+async def call_model(state: AssistantState, runtime: Runtime[AssistantContext], *, model, final=False):
+    runtime.stream_writer("Готовлю ответ…")
     updates = list(state.get("pending_errors", []))
     options = {}
     if final:
@@ -163,7 +166,8 @@ def use_fallback(state: AssistantState) -> Command[Literal["fallback"]]:
     return Command(goto="fallback")
 
 
-async def fallback_answer(state: AssistantState):
+async def fallback_answer(state: AssistantState, runtime: Runtime[AssistantContext]):
+    runtime.stream_writer("Готовлю ответ…")
     sources = state["retrieved"]
     text, cited = tidy(await chat(build_messages(state["query"], sources)), sources)
     return {"text": text, "cited": cited}
@@ -189,11 +193,9 @@ async def log_answer(state: AssistantState, runtime: Runtime[AssistantContext]):
     record = {"user": context.user, "question": state["question"]}
     if blocked := state.get("blocked"):
         await asyncio.to_thread(guard.log, **record, blocked=blocked)
-        tracing.annotate(output=blocked, metadata={"blocked": True})
         return {}
     if error := state.get("error"):
         await asyncio.to_thread(guard.log, **record, error=error)
-        tracing.annotate(level="ERROR", status_message=error)
         return {}
     usage = request_usage.get()
     record.update(
@@ -207,7 +209,6 @@ async def log_answer(state: AssistantState, runtime: Runtime[AssistantContext]):
         return {"text": "Не удалось сформулировать ответ. Попробуйте переформулировать вопрос.", "cited": []}
     text, cited = plain(state["text"]), state["cited"]
     await asyncio.to_thread(guard.log, **record, answer=text, sources=format_sources(cited))
-    tracing.annotate(output=text, metadata={"query": state["query"], "sources": [s["title"] for s in cited], "tools": state.get("called", [])})
     return {}
 
 
@@ -255,9 +256,19 @@ async def load_assistant():
     return assistant_graph(await client.get_tools())
 
 
-async def run_assistant(graph, searcher, question, history=None, k=K, *, user=None):
-    return await graph.ainvoke(
-        {"question": question, "history": history or [], "query": question, "steps": 0},
-        config={"callbacks": tracing.langchain_callbacks(), "run_name": "assistant"},
-        context=AssistantContext(searcher, k, user, time.monotonic()),
-    )
+async def run_assistant(graph, searcher, question, history=None, k=K, *, user=None, on_progress=None):
+    inputs = {"question": question, "history": history or [], "query": question, "steps": 0}
+    config = {"callbacks": tracing.langchain_callbacks(), "run_name": "assistant"}
+    context = AssistantContext(searcher, k, user, time.monotonic())
+    with tracing.preserve_context():
+        if on_progress is None:
+            return await graph.ainvoke(inputs, config=config, context=context)
+        state = inputs
+        async for event in graph.astream(
+            inputs, config=config, context=context, stream_mode=["custom", "values"], version="v2",
+        ):
+            if event["type"] == "custom":
+                on_progress(event["data"])
+            else:
+                state = event["data"]
+        return state
