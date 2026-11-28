@@ -1,4 +1,5 @@
 import asyncio
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -85,3 +86,46 @@ async def test_final_reply_is_sent_if_status_can_no_longer_be_edited(message):
 
     status.delete.assert_awaited_once()
     message.answer.assert_awaited_once_with("<b>Ответ</b>", parse_mode="HTML", disable_web_page_preview=True)
+
+
+async def test_handle_delivers_cited_originals_once_after_text(monkeypatch, message, tmp_path):
+    file = tmp_path / "abcdef012345_BRW001.pdf"
+    file.touch()
+    second_file = tmp_path / "Правила.pdf"
+    second_file.touch()
+    url = "https://priem.mirea.ru/first"
+    second_url = "https://priem.mirea.ru/second"
+    sources = [
+        {"title": "Сайт", "place": "https://priem.mirea.ru", "chunk_ids": ["page#0"]},
+        {"title": "Приказ", "place": url, "chunk_ids": ["first#0", "first#1"]},
+        {"title": "Отсутствующий файл", "place": url, "chunk_ids": ["missing#0"]},
+        {"title": "Правила / приёма.pdf", "place": second_url, "chunk_ids": ["second#0"]},
+    ]
+    attachments = {
+        "first": {"url": url, "path": file.name, "filename": "Приказ об оплате обучения.pdf"},
+        "second": {"url": second_url, "path": second_file.name},
+        "missing": {"url": url, "path": "Отсутствует.pdf"},
+        "other": {"url": url, "path": "Не процитировано.pdf"},
+    }
+    (tmp_path / attachments["other"]["path"]).touch()
+    monkeypatch.setattr(bot, "source_attachments", partial(bot.source_attachments, data_root=tmp_path))
+    monkeypatch.setattr(bot, "STATUS_DELAY", 30)
+    reply = "Ответ [1][2][3][4]"
+    monkeypatch.setattr(bot, "respond", AsyncMock(return_value=(reply, sources, message.text)))
+    uploads = []
+
+    async def upload(document, *, caption):
+        message.answer.assert_awaited_once()
+        uploads.append((document.path, document.filename, caption))
+        if document.path == file:
+            raise OSError("upload failed")
+
+    message.answer_document = AsyncMock(side_effect=upload)
+    await bot.handle(message, object(), object(), attachments=attachments)
+
+    assert uploads == [
+        (file, "Приказ об оплате обучения.pdf", "Источник [2]"),
+        (second_file, "Правила приёма.pdf", "Источник [4]"),
+    ]
+    assert url in message.answer.await_args.args[0]
+    assert bot.histories[10][-1]["content"] == reply

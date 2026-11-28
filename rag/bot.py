@@ -6,10 +6,11 @@ from contextlib import suppress
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.types import FSInputFile, Message
 
 from rag.agent import load_assistant
 from rag.ask import HISTORY_TURNS, plain, respond
+from rag.attachments import load_attachments, source_attachments
 from rag.search import Searcher, open_searcher
 from rag.telegram_format import format_reply
 
@@ -113,8 +114,16 @@ async def send_reply(message: Message, text, sources, status):
         await send(message.answer, *part)
 
 
+async def send_attachments(message: Message, sources, attachments):
+    for number, path, filename in source_attachments(sources, attachments):
+        try:
+            await message.answer_document(FSInputFile(path, filename=filename), caption=f"Источник [{number}]")
+        except (TelegramAPIError, OSError, TimeoutError):
+            logging.warning("Не удалось отправить вложение %s", path.name, exc_info=True)
+
+
 @dp.message()
-async def handle(message: Message, searcher: Searcher, graph):
+async def handle(message: Message, searcher: Searcher, graph, attachments=None):
     if not message.text:
         await message.answer("Я понимаю только текстовые вопросы.")
         return
@@ -137,6 +146,8 @@ async def handle(message: Message, searcher: Searcher, graph):
             await status
         await send_reply(message, text.strip() or "Не удалось сформулировать ответ.", found, progress.status)
         histories[chat_id] = (history + [{"role": "user", "content": message.text}, {"role": "assistant", "content": plain(text)}])[-2 * HISTORY_TURNS:]
+        if attachments:
+            await send_attachments(message, found, attachments)
 
 
 async def main():
@@ -144,7 +155,7 @@ async def main():
     graph = await load_assistant()
     bot = Bot(os.environ["TELEGRAM_TOKEN"])
     async with open_searcher() as searcher:
-        await dp.start_polling(bot, searcher=searcher, graph=graph)
+        await dp.start_polling(bot, searcher=searcher, graph=graph, attachments=load_attachments())
 
 
 if __name__ == "__main__":
