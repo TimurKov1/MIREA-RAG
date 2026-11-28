@@ -117,7 +117,7 @@ async def send_reply(message: Message, text, sources, status):
 async def send_attachments(message: Message, sources, attachments):
     for number, path, filename in source_attachments(sources, attachments):
         try:
-            await message.answer_document(FSInputFile(path, filename=filename), caption=f"Источник [{number}]")
+            await message.answer_document(FSInputFile(path, filename=filename))
         except (TelegramAPIError, OSError, TimeoutError):
             logging.warning("Не удалось отправить вложение %s", path.name, exc_info=True)
 
