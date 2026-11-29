@@ -1,8 +1,20 @@
 import html
 import re
 
+from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
+
+NEW_DIALOG = "Новый диалог"
+CONTACT_OPERATOR = "Позвать оператора"
+MY_TICKETS = "Мои обращения"
 LIMIT = 3800
 HEADING = re.compile(r"^[^\[\]•\-*\d][^\[\]]{0,58}:$")
+
+
+def main_keyboard(tickets_enabled):
+    rows = [[KeyboardButton(text=NEW_DIALOG)]]
+    if tickets_enabled:
+        rows.append([KeyboardButton(text=CONTACT_OPERATOR), KeyboardButton(text=MY_TICKETS)])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
 
 
 def escape(text):

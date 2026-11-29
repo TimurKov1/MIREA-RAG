@@ -4,7 +4,7 @@ import os
 from contextlib import suppress
 from functools import partial
 
-from aiogram import Bot, Dispatcher, Router
+from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import FSInputFile, Message
@@ -13,15 +13,14 @@ from rag.agent import load_assistant
 from rag.ask import HISTORY_TURNS, plain, respond
 from rag.attachments import load_attachments, source_attachments
 from rag.search import Searcher, open_searcher
-from rag.telegram_format import format_reply
+from rag.telegram_format import NEW_DIALOG, format_reply, main_keyboard
 from rag.ticket_bot import (
     TicketSettings, begin_ticket, deliver_ticket_event, operator_question, requests_operator, router as ticket_router,
 )
 from rag.tickets import TicketStore
 
 GREETING = ("Здравствуйте! Я помощник приёмной комиссии РТУ МИРЭА. Задайте вопрос о поступлении: программы, баллы, "
-            "стоимость, документы, сроки. Я отвечаю по материалам сайта priem.mirea.ru и указываю источники.\n\n"
-            "/new — начать новый разговор.")
+            "стоимость, документы, сроки. Я отвечаю по материалам сайта priem.mirea.ru и указываю источники.")
 TYPING_INTERVAL = 4.0
 STATUS_DELAY = 1.5
 STATUS_REQUEST_TIMEOUT = 3.0
@@ -34,23 +33,29 @@ locks = {}
 
 
 @dp.message(Command("start"))
-async def start(message: Message):
-    await message.answer(GREETING)
+async def start(message: Message, tickets=None):
+    menu = main_keyboard(bool(tickets)) if message.chat.type == "private" else None
+    await message.answer(GREETING, reply_markup=menu)
 
 
+@dp.message(F.chat.type == "private", F.text == NEW_DIALOG)
 @dp.message(Command("new"))
-async def new(message: Message):
-    histories.pop(message.chat.id, None)
-    await message.answer("Начали сначала. Задайте вопрос.")
+async def new(message: Message, tickets=None):
+    chat_id = message.chat.id
+    async with locks.setdefault(chat_id, asyncio.Lock()):
+        histories.pop(chat_id, None)
+        menu = main_keyboard(bool(tickets)) if message.chat.type == "private" else None
+        await message.answer("Начали сначала. Задайте вопрос.", reply_markup=menu)
 
 
-async def send(send_text, html_text, plain_text):
+async def send(send_text, html_text, plain_text, *, reply_markup=None):
     """Отправляет часть ответа с разметкой; если Telegram её не принял, тот же текст без разметки."""
+    markup = {"reply_markup": reply_markup} if reply_markup else {}
     try:
-        await send_text(html_text, parse_mode="HTML", disable_web_page_preview=True)
+        await send_text(html_text, parse_mode="HTML", disable_web_page_preview=True, **markup)
     except TelegramBadRequest:
         logging.warning("Telegram не принял разметку, отправляю простым текстом")
-        await send_text(plain_text[:4096], disable_web_page_preview=True)
+        await send_text(plain_text[:4096], disable_web_page_preview=True, **markup)
 
 
 async def keep_typing(message: Message):
@@ -106,17 +111,20 @@ class ReplyProgress:
                 logging.debug("Не удалось обновить сообщение о ходе работы", exc_info=True)
 
 
-async def send_reply(message: Message, text, sources, status):
+async def send_reply(message: Message, text, sources, status, *, menu=None):
     first, *remaining = format_reply(text, sources)
-    if status is None:
-        await send(message.answer, *first)
+    if status is None or menu is not None:
+        await send(message.answer, *first, reply_markup=menu)
+        if status is not None:
+            with suppress(TelegramAPIError):
+                await status.delete()
     else:
         try:
             await send(status.edit_text, *first)
         except TelegramAPIError:
             with suppress(TelegramAPIError):
                 await status.delete()
-            await send(message.answer, *first)
+            await send(message.answer, *first, reply_markup=menu)
     for part in remaining:
         await send(message.answer, *part)
 
@@ -139,6 +147,7 @@ async def handle(message: Message, searcher: Searcher, graph, attachments=None, 
     chat_id = message.chat.id
     async with locks.setdefault(chat_id, asyncio.Lock()):
         history = histories.get(chat_id, [])
+        menu = main_keyboard(bool(tickets)) if not history and message.chat.type == "private" else None
         ticket_user = message.from_user.id if tickets and message.chat.type == "private" and message.from_user else None
         if ticket_user and requests_operator(message.text):
             previous = next((item["content"] for item in reversed(history) if item["role"] == "user"), "")
@@ -160,7 +169,7 @@ async def handle(message: Message, searcher: Searcher, graph, attachments=None, 
             with suppress(asyncio.CancelledError):
                 await typing
             await status
-        await send_reply(message, text.strip() or "Не удалось сформулировать ответ.", found, progress.status)
+        await send_reply(message, text.strip() or "Не удалось сформулировать ответ.", found, progress.status, menu=menu)
         histories[chat_id] = (history + [{"role": "user", "content": message.text}, {"role": "assistant", "content": plain(text)}])[-2 * HISTORY_TURNS:]
         if attachments:
             await send_attachments(message, found, attachments)

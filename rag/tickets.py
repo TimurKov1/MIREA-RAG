@@ -46,13 +46,6 @@ def status_label(ticket):
     return "Ответ получен" if ticket["answer_delivered"] else STATUS_LABELS[ticket["status"]]
 
 
-def user_card(ticket):
-    body = f"Обращение №{ticket['id']} · {status_label(ticket)}\n{ticket['question']}"
-    if ticket["answer"]:
-        body += f"\n\nОтвет оператора\n{ticket['answer']}"
-    return body
-
-
 class TicketStore:
     def __init__(self, dsn):
         self.dsn = dsn

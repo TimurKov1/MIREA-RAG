@@ -89,7 +89,8 @@ async def test_telegram_ticket_flow(store, monkeypatch):
     from aiogram.methods import SendMessage
     from aiogram.types import Update
 
-    from rag.bot import dp
+    from rag import bot as rag_bot
+    from rag.telegram_format import CONTACT_OPERATOR, MY_TICKETS, NEW_DIALOG
     from rag.ticket_bot import TicketSettings, deliver_ticket_event
 
     client = Bot("123456:token")
@@ -99,6 +100,7 @@ async def test_telegram_ticket_flow(store, monkeypatch):
     message_numbers = count(1)
     update_numbers = count(1)
     texts = []
+    history = {10: [{"role": "user", "content": "Уточните <условия> договора & сроки"}]}
 
     async def telegram(bot, method, **kwargs):
         if isinstance(method, SendMessage):
@@ -108,9 +110,9 @@ async def test_telegram_ticket_flow(store, monkeypatch):
         return True
 
     async def update(**payload):
-        return await dp.feed_update(
+        return await rag_bot.dp.feed_update(
             client, Update.model_validate({"update_id": next(update_numbers), **payload}),
-            tickets=store, ticket_settings=settings,
+            tickets=store, ticket_settings=settings, histories=history,
         )
 
     def user(user_id):
@@ -138,30 +140,45 @@ async def test_telegram_ticket_flow(store, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(client, "session", AsyncMock(side_effect=telegram))
-        await update(message=message(10, 10, "/operator Уточните условия договора"))
+        patch.setattr(rag_bot, "histories", history)
+        await update(message=message(10, 10, "/start"))
+        menu = texts[-1][0].reply_markup
+        assert menu.is_persistent
+        assert [[button.text for button in row] for row in menu.keyboard] == [[NEW_DIALOG], [CONTACT_OPERATOR, MY_TICKETS]]
+        await update(message=message(10, 10, CONTACT_OPERATOR))
         preview, preview_id = texts[-1]
-        assert "Черновик" in preview.text and "Уточните условия договора" in preview.text
+        assert "<b>Черновик обращения</b>" in preview.text and "&lt;условия&gt; договора &amp; сроки" in preview.text
+        assert preview.parse_mode == "HTML" and preview.reply_markup.inline_keyboard[0][0].style == "success"
         assert not await store.deliver_next(deliver)
         await click(10, preview, preview_id)
         assert await store.deliver_next(deliver)
         card, card_id = texts[-1]
-        assert card.chat_id == settings.staff_chat_id and "Ожидает оператора" in card.text
+        assert card.chat_id == settings.staff_chat_id and "🟡 <b>Ожидает оператора</b>" in card.text
+        await update(message=message(10, 10, MY_TICKETS))
+        assert texts[-1][0].reply_markup.inline_keyboard[0][0].text.startswith("🟡")
 
         await click(50, card, card_id)
         assert (await store.list(10))[0]["status"] == "waiting"
         await click(30, card, card_id)
         assert await store.deliver_next(deliver)
-        assert texts[-1][0].chat_id == 10 and "взято в работу" in texts[-1][0].text
+        assert texts[-1][0].chat_id == 10 and "🔵 <b>В работе</b>" in texts[-1][0].text
+        await update(message=message(10, 10, MY_TICKETS))
+        assert texts[-1][0].reply_markup.inline_keyboard[0][0].style == "primary"
 
         await update(message=message(
-            30, settings.staff_chat_id, "Подайте заявление до пятницы.",
+            30, settings.staff_chat_id, "Подайте заявление <до пятницы>.",
             reply=message(bot_user, settings.staff_chat_id, card.text, message_id=card_id),
         ))
         answer, answer_id = texts[-1]
         assert answer.chat_id == settings.staff_chat_id
         await click(30, answer, answer_id)
         assert await store.deliver_next(deliver)
-        assert texts[-1][0].chat_id == 10 and "Подайте заявление до пятницы." in texts[-1][0].text
+        assert texts[-1][0].chat_id == 10 and "Подайте заявление &lt;до пятницы&gt;." in texts[-1][0].text
+        assert "🟢 <b>Ответ получен</b>" in texts[-1][0].text
+        await update(message=message(10, 10, MY_TICKETS))
+        assert texts[-1][0].reply_markup.inline_keyboard[0][0].style == "success"
         await update(message=message(10, 10, "/tickets 1"))
-        assert "Ответ получен" in texts[-1][0].text
+        assert "<b>Ответ оператора</b>" in texts[-1][0].text
+        await update(message=message(10, 10, NEW_DIALOG))
+        assert 10 not in history and "Начали сначала" in texts[-1][0].text
     await client.session.close()

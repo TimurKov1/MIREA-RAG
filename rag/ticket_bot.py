@@ -11,11 +11,14 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramFor
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from rag.tickets import TICKET_TEXT_LIMIT, status_label, user_card
+from rag.telegram_format import CONTACT_OPERATOR, MY_TICKETS, escape, main_keyboard
+from rag.tickets import TICKET_TEXT_LIMIT, status_label
 
 router = Router(name="tickets")
 PRIVATE = F.chat.type == "private"
 DRAFT_PROMPT = "Ответьте на это сообщение текстом, который нужно передать оператору."
+STATUS_ICONS = {"waiting": "🟡", "assigned": "🔵", "answered": "🟢"}
+STATUS_STYLES = {"assigned": "primary", "answered": "success"}
 OPERATOR_REQUEST = re.compile(
     r"\b(?:позов(?:и|ите)|позвать|вызов(?:и|ите)|вызвать|подключ(?:и|ите|ить)|приглас(?:и|ите|ить))\s+(?:(?:живого|мне)\s+)?"
     r"(?:оператора|куратора|сотрудника|человека)\b|"
@@ -59,11 +62,21 @@ class TicketSettings:
         return chat_id == self.staff_chat_id and user_id in self.operators
 
 
-def keyboard(*buttons):
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=text, callback_data=f"ticket:{action}:{ticket['id']}:{ticket['revision']}")]
-        for text, action, ticket in buttons
-    ])
+def ticket_button(text, action, ticket, *, style=None):
+    return InlineKeyboardButton(text=text, callback_data=f"ticket:{action}:{ticket['id']}:{ticket['revision']}", style=style)
+
+
+def ticket_header(ticket_id, status, label):
+    return f"<b>Обращение №{ticket_id}</b>\n{STATUS_ICONS[status]} <b>{label}</b>"
+
+
+def ticket_card(ticket, *, staff=False):
+    label = "Ответ сохранён" if staff and ticket["status"] == "answered" else status_label(ticket)
+    header = ticket_header(ticket["id"], ticket["status"], label)
+    body = f"{header}\n\n<b>Вопрос</b>\n{escape(ticket['question'])}"
+    if ticket["answer"] and not staff:
+        body += f"\n\n<b>Ответ оператора</b>\n{escape(ticket['answer'])}"
+    return body
 
 
 async def ask_for_question(message, tickets, ticket):
@@ -79,8 +92,12 @@ async def preview(message, tickets, ticket):
         await ask_for_question(message, tickets, ticket)
         return
     await message.answer(
-        f"Черновик обращения\n\n{ticket['question']}\n\nЭтот текст получат операторы после подтверждения.",
-        reply_markup=keyboard(("Отправить", "submit", ticket), ("Изменить", "edit", ticket), ("Отменить", "cancel", ticket)),
+        f"<b>Черновик обращения</b>\n\n<b>Вопрос</b>\n{escape(ticket['question'])}",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [ticket_button("Отправить оператору", "submit", ticket, style="success")],
+            [ticket_button("Изменить", "edit", ticket), ticket_button("Отменить", "cancel", ticket, style="danger")],
+        ]),
     )
 
 
@@ -92,14 +109,17 @@ async def begin_ticket(message, tickets, question, *, offer=False):
     if offer:
         await message.answer(
             "Можно передать вопрос оператору.",
-            reply_markup=keyboard(("Создать обращение", "preview", ticket)),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [ticket_button("Создать обращение", "preview", ticket, style="primary")],
+            ]),
         )
     else:
         await preview(message, tickets, ticket)
 
 
 @router.message(Command("operator"), PRIVATE)
-async def operator_command(message: Message, command: CommandObject, tickets=None, histories=None):
+@router.message(PRIVATE, F.text == CONTACT_OPERATOR)
+async def operator_command(message: Message, command: CommandObject | None = None, tickets=None, histories=None):
     if tickets is None:
         await message.answer("Обращения к оператору сейчас недоступны.")
         return
@@ -107,28 +127,42 @@ async def operator_command(message: Message, command: CommandObject, tickets=Non
         (item["content"] for item in reversed((histories or {}).get(message.chat.id, ())) if item["role"] == "user"),
         "",
     )
-    await begin_ticket(message, tickets, command.args or previous)
+    await begin_ticket(message, tickets, command.args if command and command.args else previous)
 
 
 @router.message(Command("tickets"), PRIVATE)
-async def tickets_command(message: Message, command: CommandObject, tickets=None):
+@router.message(PRIVATE, F.text == MY_TICKETS)
+async def tickets_command(message: Message, command: CommandObject | None = None, tickets=None):
     if tickets is None:
         await message.answer("Обращения к оператору сейчас недоступны.")
         return
-    if command.args:
+    if command and command.args:
         raw_id = command.args.strip().removeprefix("#").removeprefix("№")
         ticket = await tickets.get(message.from_user.id, int(raw_id)) if re.fullmatch(r"[0-9]{1,18}", raw_id) else None
-        await message.answer(user_card(ticket) if ticket else "Обращение не найдено. Список — /tickets.")
+        await show_ticket(message, ticket)
         return
     rows = await tickets.list(message.from_user.id)
     if not rows:
-        await message.answer("У вас пока нет обращений. Создать обращение — /operator.")
+        await message.answer("У вас пока нет обращений.", reply_markup=main_keyboard(True))
         return
     await message.answer(
-        "Последние обращения",
-        reply_markup=keyboard(*[
-            (f"№{ticket['id']} · {status_label(ticket)}", "view", ticket) for ticket in rows
+        "<b>Мои обращения</b>",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [ticket_button(
+                f"{STATUS_ICONS[ticket['status']]} №{ticket['id']} · {status_label(ticket)}",
+                "view", ticket, style=STATUS_STYLES.get(ticket["status"]),
+            )]
+            for ticket in rows
         ]),
+    )
+
+
+async def show_ticket(message, ticket):
+    await message.answer(
+        ticket_card(ticket) if ticket else "Обращение не найдено.",
+        parse_mode="HTML",
+        reply_markup=main_keyboard(True),
     )
 
 
@@ -144,11 +178,6 @@ async def edit_user_draft(message: Message, tickets=None):
     if not ticket:
         raise SkipHandler
     await preview(message, tickets, ticket)
-
-
-def staff_card(ticket):
-    status = "Ответ оператора сохранён" if ticket["status"] == "answered" else status_label(ticket)
-    return f"Обращение №{ticket['id']} · {status}\n\n{ticket['question']}"
 
 
 @router.message(F.chat.type.in_({"group", "supergroup"}), F.reply_to_message, F.text)
@@ -171,8 +200,11 @@ async def prepare_operator_answer(message: Message, tickets=None, ticket_setting
     ticket = await tickets.draft_answer(message.from_user.id, card_id, answer)
     if ticket:
         await message.reply(
-            f"Ответ для обращения №{ticket['id']}\n\n{answer}",
-            reply_markup=keyboard(("Отправить пользователю", "answer", ticket)),
+            f"<b>Черновик ответа · №{ticket['id']}</b>\n\n{escape(answer)}",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [ticket_button("Отправить пользователю", "answer", ticket, style="success")],
+            ]),
         )
 
 
@@ -197,7 +229,10 @@ async def ticket_callback(callback: CallbackQuery, tickets=None, ticket_settings
                 return
             await callback.answer("Вы взяли обращение")
             with suppress(TelegramAPIError):
-                await message.edit_text(staff_card(ticket) + "\n\nЧтобы ответить, ответьте на эту карточку.")
+                await message.edit_text(
+                    ticket_card(ticket, staff=True) + "\n\n<i>Отправьте ответ реплаем на эту карточку.</i>",
+                    parse_mode="HTML",
+                )
         else:
             ticket = await tickets.answer(ticket_id, actor, revision)
             if not ticket:
@@ -208,7 +243,8 @@ async def ticket_callback(callback: CallbackQuery, tickets=None, ticket_settings
                 await message.edit_reply_markup(reply_markup=None)
             with suppress(TelegramAPIError):
                 await message.bot.edit_message_text(
-                    staff_card(ticket), chat_id=message.chat.id, message_id=ticket["operator_message_id"],
+                    ticket_card(ticket, staff=True), chat_id=message.chat.id, message_id=ticket["operator_message_id"],
+                    parse_mode="HTML",
                 )
         return
 
@@ -218,14 +254,14 @@ async def ticket_callback(callback: CallbackQuery, tickets=None, ticket_settings
     if action == "view":
         ticket = await tickets.get(actor, ticket_id)
         await callback.answer()
-        await message.answer(user_card(ticket) if ticket else "Обращение не найдено.")
+        await show_ticket(message, ticket)
         return
     if action == "submit":
         ticket = await tickets.submit(ticket_id, actor, revision)
         if ticket:
             await callback.answer(f"Обращение №{ticket_id}")
             with suppress(TelegramAPIError):
-                await message.edit_text(user_card(ticket))
+                await message.edit_text(ticket_card(ticket), parse_mode="HTML")
             return
     elif action == "cancel":
         if await tickets.cancel(ticket_id, actor, revision):
@@ -251,14 +287,23 @@ async def deliver_ticket_event(bot, settings, event):
         async with asyncio.timeout(20):
             if kind == "submitted":
                 sent = await bot.send_message(
-                    settings.staff_chat_id, staff_card(event),
-                    reply_markup=keyboard(("Взять в работу", "take", event)),
+                    settings.staff_chat_id, ticket_card(event, staff=True),
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                        [ticket_button("Взять в работу", "take", event, style="primary")],
+                    ]),
                 )
-            elif kind == "assigned":
-                sent = await bot.send_message(event["chat_id"], f"Обращение №{ticket_id} взято в работу.")
             else:
+                if kind == "assigned":
+                    text = ticket_header(ticket_id, "assigned", "В работе")
+                else:
+                    header = ticket_header(ticket_id, "answered", "Ответ получен")
+                    text = f"{header}\n\n<b>Ответ оператора</b>\n{escape(event['answer'])}"
                 sent = await bot.send_message(
-                    event["chat_id"], f"Ответ оператора по обращению №{ticket_id}\n\n{event['answer']}",
+                    event["chat_id"], text, parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                        [ticket_button("Открыть обращение", "view", event)],
+                    ]),
                 )
         return sent.message_id, None
     except TelegramRetryAfter as error:

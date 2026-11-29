@@ -8,6 +8,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import EditMessageText
 
 from rag import bot
+from rag.telegram_format import NEW_DIALOG, main_keyboard
 
 pytestmark = pytest.mark.anyio
 
@@ -18,13 +19,14 @@ def message(monkeypatch):
     monkeypatch.setattr(bot, "locks", {})
     return SimpleNamespace(
         text="Какие документы нужны?",
-        chat=SimpleNamespace(id=10),
+        chat=SimpleNamespace(id=10, type="private"),
         bot=SimpleNamespace(send_chat_action=AsyncMock()),
         answer=AsyncMock(),
     )
 
 
 async def test_slow_reply_refreshes_typing_and_replaces_status(monkeypatch, message):
+    bot.histories[10] = [{"role": "user", "content": "Предыдущий вопрос"}]
     monkeypatch.setattr(bot, "STATUS_DELAY", 0)
     monkeypatch.setattr(bot, "TYPING_INTERVAL", 0.01)
     shown = asyncio.Event()
@@ -75,7 +77,23 @@ async def test_fast_reply_sends_no_status(monkeypatch, message):
 
     await bot.handle(message, object(), object())
 
-    message.answer.assert_awaited_once_with("Ответ", parse_mode="HTML", disable_web_page_preview=True)
+    message.answer.assert_awaited_once_with(
+        "Ответ", parse_mode="HTML", disable_web_page_preview=True, reply_markup=main_keyboard(False),
+    )
+    assert message.answer.await_args.kwargs["reply_markup"].keyboard[0][0].text == NEW_DIALOG
+
+
+async def test_first_slow_reply_shows_menu_in_final_message(message):
+    status = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
+    menu = main_keyboard(True)
+
+    await bot.send_reply(message, "Ответ", [], status, menu=menu)
+
+    status.delete.assert_awaited_once()
+    status.edit_text.assert_not_called()
+    message.answer.assert_awaited_once_with(
+        "Ответ", parse_mode="HTML", disable_web_page_preview=True, reply_markup=menu,
+    )
 
 
 async def test_final_reply_is_sent_if_status_can_no_longer_be_edited(message):
