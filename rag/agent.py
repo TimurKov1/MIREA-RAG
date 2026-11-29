@@ -18,9 +18,19 @@ from rag import guard, tracing
 from rag.ask import K, SYSTEM, build_messages, format_sources, plain, rewrite, tidy
 from rag.llm import add_usage, chat, deepseek_model, record_usage, request_usage
 from rag.search import Searcher, retrieve
+from rag.tickets import TICKET_TOOLS
 from rag.tool_results import ToolResult, register_source, render_tool_result
 
 MAX_STEPS = 5
+HANDOFF_MARKER = "[[НУЖЕН_ОПЕРАТОР]]"
+HANDOFF_RULES = (
+    "\n\nОбращения к оператору:"
+    f"\n- Если данных в источниках и инструментах недостаточно для ответа на вопрос о МИРЭА, добавь отдельной последней строкой {HANDOFF_MARKER}."
+    f" Поставь {HANDOFF_MARKER} также при явной просьбе передать вопрос оператору. В остальных случаях его не ставь."
+    "\n- Сначала выполни необходимые поиски. Для уточняющих вопросов, отказов на посторонние темы и технических ошибок метку не ставь."
+    "\n- При запросе о статусе обращения используй get_ticket_status или list_my_tickets, если они доступны."
+    " Для этих вопросов источником служит результат инструмента, ссылки на документы не нужны."
+)
 
 OLD_RULE = SYSTEM[SYSTEM.index("- На вопросы «сколько всего»"):SYSTEM.index("\n", SYSTEM.index("- На вопросы «сколько всего»"))]
 BEFORE_SAFETY, SAFETY = SYSTEM.split("\n\nБезопасность:", 1)
@@ -54,6 +64,7 @@ class AssistantState(MessagesState):
     text: str
     blocked: str
     error: str
+    offer_ticket: bool
 
 
 @dataclass
@@ -62,6 +73,7 @@ class AssistantContext:
     k: int
     user: str | int | None
     started: float
+    ticket_user_id: int | None = None
     sources: list[dict] = field(default_factory=list)
     tool_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -97,7 +109,8 @@ def prepare_messages(state: AssistantState, runtime: Runtime[AssistantContext]):
         "\n\n(Если вопрос про количество, наибольшее или наименьшее значение, список программ по условию или просят рассказать о конкретной программе, "
         "источники выше неполные: сразу вызови инструменты, а не отвечай по источникам и не предлагай пользователю что-то сделать.)"
     )
-    messages = build_messages(state["query"], context.sources, system=AGENT_SYSTEM, suffix=hint)
+    system = AGENT_SYSTEM + HANDOFF_RULES if context.ticket_user_id is not None else AGENT_SYSTEM
+    messages = build_messages(state["query"], context.sources, system=system, suffix=hint)
     return {"messages": messages}
 
 
@@ -157,9 +170,15 @@ def finish_answer(state: AssistantState, runtime: Runtime[AssistantContext]):
     greeting = r"(здравствуйте|привет|добрый (день|вечер|утро))"
     if re.match(greeting, text, re.I) and not re.match(greeting, query.strip(), re.I):
         raise RuntimeError("модель ответила приветствием вместо ответа")
-    text, cited = tidy(text, runtime.context.sources)
     called = [message.name for message in state["messages"] if isinstance(message, ToolMessage)]
-    return {"text": text, "cited": cited, "called": called}
+    return finish_text(text, runtime.context.sources, runtime.context.ticket_user_id) | {"called": called}
+
+
+def finish_text(text, sources, ticket_user_id):
+    head, separator, last = text.strip().rpartition("\n")
+    offer = ticket_user_id is not None and bool(separator and head.strip() and last.strip() == HANDOFF_MARKER)
+    text, cited = tidy(head.rstrip() if offer else text, sources)
+    return {"text": text, "cited": cited, "offer_ticket": offer}
 
 
 def use_fallback(state: AssistantState) -> Command[Literal["fallback"]]:
@@ -169,8 +188,9 @@ def use_fallback(state: AssistantState) -> Command[Literal["fallback"]]:
 async def fallback_answer(state: AssistantState, runtime: Runtime[AssistantContext]):
     runtime.stream_writer("Готовлю ответ…")
     sources = state["retrieved"]
-    text, cited = tidy(await chat(build_messages(state["query"], sources)), sources)
-    return {"text": text, "cited": cited}
+    actor = runtime.context.ticket_user_id
+    system = SYSTEM + HANDOFF_RULES if actor is not None else SYSTEM
+    return finish_text(await chat(build_messages(state["query"], sources, system=system)), sources, actor)
 
 
 def report_error(state: AssistantState, error: NodeError, runtime: Runtime[AssistantContext]) -> Command[Literal["log"]]:
@@ -246,20 +266,33 @@ def assistant_graph(tools):
     )
 
 
+async def propagate_ticket_actor(request, execute):
+    if request.name not in TICKET_TOOLS:
+        return await execute(request)
+    context = getattr(request.runtime, "context", None)
+    actor = getattr(context, "ticket_user_id", None)
+    token = os.getenv("TICKETS_MCP_TOKEN")
+    if actor is None or not token:
+        return await execute(request)
+    headers = dict(request.headers or {})
+    headers.update({"x-mirea-ticket-user": str(actor), "x-mirea-ticket-token": token})
+    return await execute(request.override(headers=headers))
+
+
 async def load_assistant():
     client = MultiServerMCPClient({
         "admissions": {
             "url": os.getenv("MCP_URL", "http://127.0.0.1:8000/mcp"),
             "transport": "streamable_http",
         },
-    }, tool_interceptors=[tracing.propagate_mcp_trace] if tracing.ENABLED else [])
+    }, tool_interceptors=[propagate_ticket_actor, *([tracing.propagate_mcp_trace] if tracing.ENABLED else [])])
     return assistant_graph(await client.get_tools())
 
 
-async def run_assistant(graph, searcher, question, history=None, k=K, *, user=None, on_progress=None):
+async def run_assistant(graph, searcher, question, history=None, k=K, *, user=None, on_progress=None, ticket_user_id=None):
     inputs = {"question": question, "history": history or [], "query": question, "steps": 0}
     config = {"callbacks": tracing.langchain_callbacks(), "run_name": "assistant"}
-    context = AssistantContext(searcher, k, user, time.monotonic())
+    context = AssistantContext(searcher, k, user, time.monotonic(), ticket_user_id=ticket_user_id)
     with tracing.preserve_context():
         if on_progress is None:
             return await graph.ainvoke(inputs, config=config, context=context)

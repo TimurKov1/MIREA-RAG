@@ -116,3 +116,48 @@ async def test_greeting_in_question_is_allowed(monkeypatch, mcp_tools):
     script(monkeypatch, AIMessage("Здравствуйте! Чем могу помочь?"))
     state = await agent.run_assistant(agent.assistant_graph(mcp_tools), SEARCHER, "Здравствуйте")
     assert state["text"].startswith("Здравствуйте")
+
+
+async def test_offer_of_operator_is_returned_separately(monkeypatch):
+    script(monkeypatch, AIMessage(f"Сведений об этой процедуре нет.\n{agent.HANDOFF_MARKER}"))
+
+    state = await agent.run_assistant(
+        agent.assistant_graph([]), SEARCHER, "Как восстановиться?", ticket_user_id=11,
+    )
+
+    assert state["offer_ticket"] is True
+    assert state["text"] == "Сведений об этой процедуре нет."
+
+
+async def test_ticket_mcp_uses_authenticated_graph_user(monkeypatch):
+    import httpx
+    from langchain_mcp_adapters.client import MultiServerMCPClient
+
+    key = "test-ticket-secret"
+    monkeypatch.setenv("TICKETS_MCP_TOKEN", key)
+    tickets = SimpleNamespace(get=AsyncMock(return_value={"status": "assigned", "answer_delivered": False}))
+    app = mcp_server.create_server(SEARCHER, tickets=tickets, ticket_token=key).streamable_http_app()
+
+    def http_client(**kwargs):
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), **kwargs)
+
+    client = MultiServerMCPClient({"admissions": {
+        "url": "http://127.0.0.1:8000/mcp",
+        "transport": "streamable_http",
+        "httpx_client_factory": http_client,
+    }}, tool_interceptors=[agent.propagate_ticket_actor])
+
+    async with app.router.lifespan_context(app):
+        tools = await client.get_tools()
+        status_tool = next(tool for tool in tools if tool.name == "get_ticket_status")
+        assert set(status_tool.args_schema["properties"]) == {"ticket_id"}
+        invoke = script(monkeypatch, tool_message("get_ticket_status", {"ticket_id": 104}), AIMessage("Готово."))
+        await agent.run_assistant(agent.assistant_graph(tools), SEARCHER, "Где ответ?", ticket_user_id=42)
+        tickets.get.assert_awaited_once_with(42, 104)
+        assert "Обращение №104 · В работе" in invoke.await_args.args[0][-1].content
+
+        tickets.get.reset_mock()
+        invoke = script(monkeypatch, tool_message("get_ticket_status", {"ticket_id": 104}), AIMessage("Уточните."))
+        await agent.run_assistant(agent.assistant_graph(tools), SEARCHER, "Где ответ?")
+        tickets.get.assert_not_awaited()
+        assert "доступны в личном чате" in invoke.await_args.args[0][-1].content

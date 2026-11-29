@@ -1,4 +1,20 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    profiles: [support]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mirea_support
+      POSTGRES_USER: mirea
+      POSTGRES_PASSWORD: ${TICKETS_POSTGRES_PASSWORD:-}
+    volumes:
+      - tickets_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "mirea", "-d", "mirea_support"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
   qdrant:
     image: qdrant/qdrant:v1.14.1
     restart: unless-stopped
@@ -37,3 +53,4 @@ services:
 
 volumes:
   qdrant_data:
+  tickets_data:

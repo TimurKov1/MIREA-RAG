@@ -114,9 +114,9 @@ async def test_handle_delivers_cited_originals_once_after_text(monkeypatch, mess
     monkeypatch.setattr(bot, "respond", AsyncMock(return_value=(reply, sources, message.text)))
     uploads = []
 
-    async def upload(document, *, caption):
+    async def upload(document):
         message.answer.assert_awaited_once()
-        uploads.append((document.path, document.filename, caption))
+        uploads.append((document.path, document.filename))
         if document.path == file:
             raise OSError("upload failed")
 
@@ -124,8 +124,8 @@ async def test_handle_delivers_cited_originals_once_after_text(monkeypatch, mess
     await bot.handle(message, object(), object(), attachments=attachments)
 
     assert uploads == [
-        (file, "Приказ об оплате обучения.pdf", "Источник [2]"),
-        (second_file, "Правила приёма.pdf", "Источник [4]"),
+        (file, "Приказ об оплате обучения.pdf"),
+        (second_file, "Правила приёма.pdf"),
     ]
     assert url in message.answer.await_args.args[0]
     assert bot.histories[10][-1]["content"] == reply

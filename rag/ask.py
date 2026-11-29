@@ -100,13 +100,15 @@ def format_sources(sources):
 
 
 @observe(name="respond", capture_input=False, capture_output=False)
-async def respond(graph, searcher, user, question, history=None, *, on_progress=None):
+async def respond(graph, searcher, user, question, history=None, *, on_progress=None, ticket_user_id=None, on_handoff=None):
     """Запускает граф для пользователя с лимитами, журналом и трассировкой."""
     from rag.agent import run_assistant
 
     with tracing.session(user, "respond"), track_usage():
         tracing.annotate(input=question)
-        state = await run_assistant(graph, searcher, question, history, user=user, on_progress=on_progress)
+        state = await run_assistant(
+            graph, searcher, question, history, user=user, on_progress=on_progress, ticket_user_id=ticket_user_id,
+        )
         if error := state.get("error"):
             tracing.annotate(level="ERROR", status_message=error)
         else:
@@ -116,4 +118,6 @@ async def respond(graph, searcher, user, question, history=None, *, on_progress=
                 "tools": state.get("called", []),
             }
             tracing.annotate(output=plain(state["text"]), metadata=metadata)
+    if on_handoff and state.get("offer_ticket"):
+        on_handoff(state["query"])
     return state["text"], state.get("cited", []), state["query"]
