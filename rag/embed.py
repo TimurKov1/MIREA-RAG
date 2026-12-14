@@ -1,18 +1,20 @@
-import os
 from functools import cache
 
 import numpy as np
 from openai import AsyncOpenAI
 
-from rag.llm import API_URL
 from rag.tracing import embedding_observation
 
-EMBED_MODEL = "baai/bge-m3"
+EMBED_MODEL = "bge-m3"
 
 
 @cache
 def embedding_client():
-    return AsyncOpenAI(base_url=API_URL, api_key=os.environ["LLM_API_KEY"], max_retries=4)
+    return AsyncOpenAI(
+        base_url="http://ollama:11434/v1",
+        api_key="ollama",
+        max_retries=4,
+    )
 
 
 async def embed(texts, *, model=EMBED_MODEL, batch_size=16, timeout=300.0):

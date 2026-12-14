@@ -51,6 +51,13 @@ services:
       timeout: 3s
       retries: 12
 
+  ollama:
+    image: ollama/ollama
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+
 volumes:
   qdrant_data:
   tickets_data:
+  ollama_data:
